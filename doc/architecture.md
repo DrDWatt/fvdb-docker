@@ -1,204 +1,149 @@
-# fVDB Gaussian Splatting Platform - Multi-Container Architecture
+# Reality Engine — Architecture
 
-## Running Containers
+Two views of the platform:
 
-| Container | Image | Port | Status |
-|-----------|-------|------|--------|
-| fvdb-viewer | fvdb-training-gpu:latest | 8085 | Healthy |
-| fvdb-training-gpu | fvdb-training-gpu:latest | 8000 | Healthy |
-| fvdb-rendering | fvdb-rendering-minimal:latest | 8001 | Healthy |
-| colmap-processor | colmap-service:latest | 8003 | Healthy |
-| sam2-segmentation | sam2-service:latest | 8004 | Healthy |
-| garfield-extraction | garfield-service:latest | 8006 | Healthy |
-| svo-converter | svo-rosbag-converter:latest | 8009 | Healthy |
-| isaac-sim | isaac-sim-service:latest | 8010 | Healthy |
-| isaac-lab | isaac-lab-service:latest | 8011 | Healthy |
-| isaac-viewer | isaac-viewer:latest | 8012 | Healthy |
-| trellis-reconstructor | trellis-service:latest | 8013 | Healthy |
-| ollama-llm | ollama/ollama:latest | 11435 | Healthy |
-| usd-pipeline | fvdb-docker-usd-pipeline:latest | 8002 | Healthy |
-| streaming-server | omniverse-streaming-server:latest | 8090 | Healthy |
-| registry | registry:2 | 7000 | Running |
-| openshell-cluster-nemoclaw | ghcr.io/nvidia/openshell/cluster:0.0.12 | 8080 | Healthy |
+1. **ATC deployment (Kubernetes / Helm)**: the three viewer configurations shipped to WWT ATC on a DGX Spark.
+2. **Development stack (docker compose)**: the containers running on the Reality Engine DGX Spark today.
 
-## Mermaid Architecture Diagram
+Both run on an NVIDIA DGX Spark (GB10 Grace Blackwell, arm64, 128 GB unified CPU+GPU memory, one GPU).
+
+---
+
+## 1. ATC deployment — three Helm configurations
+
+Each chart deploys the SuperSplat viewer (:8086) with `VIEWER_PROFILE` = its configuration. The viewer
+renders splats in the user's browser (WebGL); the server holds the files and runs the AI features. Disabled
+features are not rendered in the page and their APIs answer 404.
 
 ```mermaid
 graph TB
-    %% ===== CUSTOMER-FACING UIs =====
-    subgraph UI["🖥️ Customer-Facing UIs"]
-        VIEWER["fVDB Viewer<br/>:8085<br/>3D Gaussian Splat Viewer"]
-        WORKFLOW["Training Workflow<br/>:8000/workflow<br/>Video/Photo → Splat"]
-        ISAAC_UI["ISAAC Viewer<br/>:8012<br/>SVO → Gaussian Splat"]
+    USER["Browser<br/>http://spark:30086"]
+
+    subgraph C1["reality-engine-view (configuration 1)"]
+        V1["viewer :8086<br/>profile=view<br/>navigation · flythrough · MP4"]
     end
 
-    %% ===== CORE PROCESSING PIPELINE =====
-    subgraph CORE["⚙️ Core Processing Pipeline"]
-        TRAINING["Training Service<br/>:8000<br/>Gaussian Splat Training"]
-        COLMAP["COLMAP Service<br/>:8003<br/>Structure from Motion"]
-        RENDERING["Rendering Service<br/>:8001<br/>PLY Model Rendering"]
+    subgraph C2["reality-engine-analyze (configuration 2)"]
+        V2["viewer :8086 (GPU)<br/>profile=analyze<br/>+ upload · SAM3 · Ask AI · metadata · crawler"]
+        R2["rendering :8001<br/>model documents"]
+        O2["ollama :11434 (GPU)<br/>nemotron-mini"]
+        B2["blueprints :8000<br/>web crawler · RAG refs"]
+        M2[("mongo :27017")]
+        V2 -->|"Upload Info / summaries"| R2
+        V2 -->|"Ask AI chat"| O2
+        V2 -->|"crawl · references (bearer token)"| B2
+        B2 --> M2
     end
 
-    %% ===== AI / ML SERVICES =====
-    subgraph AI["🧠 AI / ML Services"]
-        SAM2["SAM-2 Segmentation<br/>:8004<br/>Object Detection"]
-        GARFIELD["GARField Extraction<br/>:8006<br/>3D Object Extraction"]
-        OLLAMA["Ollama LLM<br/>:11435<br/>RAG Intelligence"]
-        TRELLIS["TRELLIS.2<br/>:8013<br/>Image → 3D Mesh"]
+    subgraph C3["reality-engine-reconstruct (configuration 3)"]
+        V3["viewer :8086 (GPU)<br/>profile=reconstruct<br/>+ GARField extraction"]
+        T3["trellis :8013 (GPU)<br/>TRELLIS.2 image → GLB<br/>NodePort 30813"]
+        BK3["rendering · ollama · blueprints · mongo<br/>(as configuration 2)"]
+        V3 -->|"reconstruct (masked crop)"| T3
+        V3 --> BK3
     end
 
-    %% ===== ISAAC ROBOTICS =====
-    subgraph ISAAC["🤖 ISAAC Robotics"]
-        SVO["SVO Converter<br/>:8009<br/>ZED X → ROSBAG"]
-        ISIM["ISAAC Sim<br/>:8010<br/>Robotics Simulation"]
-        ILAB["ISAAC Lab<br/>:8011<br/>RL Training"]
-    end
+    USER --> V1
+    USER --> V2
+    USER --> V3
+    USER -.->|"View 3D"| T3
 
-    %% ===== INFRASTRUCTURE =====
-    subgraph INFRA["🏗️ Infrastructure"]
-        USD["USD Pipeline<br/>:8002<br/>PLY → USD"]
-        STREAM["Streaming Server<br/>:8090<br/>WebRTC 3D Stream"]
-        REG["Docker Registry<br/>:7000"]
-        OSHELL["OpenShell Cluster<br/>:8080<br/>NemoClaw"]
-    end
-
-    %% ===== SHARED STORAGE =====
-    subgraph STORAGE["💾 Shared Volumes"]
-        MODELS[("models/<br/>PLY files")]
-        COLMAP_DATA[("colmap-data/<br/>SfM outputs")]
-        ISAAC_DATA[("isaac-data/<br/>SVO/ROSBAG")]
-        CACHE[("cache/<br/>Model weights")]
-    end
-
-    %% ===== DATA FLOW: UI → Services =====
-    VIEWER -->|"render, segment"| RENDERING
-    VIEWER -->|"auto-segment, click"| SAM2
-    VIEWER -->|"3D extract"| GARFIELD
-    VIEWER -->|"RAG query"| OLLAMA
-    VIEWER -->|"train model"| TRAINING
-
-    WORKFLOW -->|"upload video/photos"| TRAINING
-    TRAINING -->|"camera poses"| COLMAP
-
-    ISAAC_UI -->|"convert SVO"| SVO
-    ISAAC_UI -->|"COLMAP poses"| COLMAP
-    ISAAC_UI -->|"train splat"| TRAINING
-    ISAAC_UI -->|"view in fVDB"| VIEWER
-
-    %% ===== SERVICE DEPENDENCIES =====
-    COLMAP -->|"posed frames"| TRAINING
-    TRAINING -->|"trained PLY"| RENDERING
-    TRAINING -->|"PLY model"| MODELS
-    SAM2 -->|"masks"| GARFIELD
-    GARFIELD -->|"extracted .ply"| TRELLIS
-    SVO -->|"ROSBAG"| ISIM
-    ISIM -->|"scenes"| ILAB
-    RENDERING -->|"PLY"| USD
-    USD -->|"USD scene"| STREAM
-
-    %% ===== VOLUME CONNECTIONS =====
-    MODELS -.-|"read/write"| VIEWER
-    MODELS -.-|"read/write"| TRAINING
-    MODELS -.-|"read"| RENDERING
-    MODELS -.-|"read"| SAM2
-    MODELS -.-|"read"| GARFIELD
-    COLMAP_DATA -.-|"read/write"| COLMAP
-    COLMAP_DATA -.-|"read"| TRAINING
-    ISAAC_DATA -.-|"read/write"| SVO
-    ISAAC_DATA -.-|"read/write"| ISAAC_UI
-    CACHE -.-|"read/write"| TRAINING
-    CACHE -.-|"read/write"| SAM2
-
-    %% ===== STYLING =====
-    classDef ui fill:#1E54CC,stroke:#7DB5FF,color:#fff
-    classDef core fill:#0B0D12,stroke:#2F6BFF,color:#fff
-    classDef ai fill:#1a0033,stroke:#7DB5FF,color:#fff
-    classDef isaac fill:#0a2200,stroke:#76b900,color:#fff
-    classDef infra fill:#2a2a2a,stroke:#C7CBD1,color:#fff
-    classDef storage fill:#484F56,stroke:#C7CBD1,color:#fff
-
-    class VIEWER,WORKFLOW,ISAAC_UI ui
-    class TRAINING,COLMAP,RENDERING core
-    class SAM2,GARFIELD,OLLAMA,TRELLIS ai
-    class SVO,ISIM,ILAB isaac
-    class USD,STREAM,REG,OSHELL infra
-    class MODELS,COLMAP_DATA,ISAAC_DATA,CACHE storage
+    PVC[("PVC re-models<br/>.ply splats (kept on uninstall)")]
+    PVC -.- V1
+    PVC -.- V2
+    PVC -.- R2
+    PVC -.- V3
 ```
 
-## Network Topology
+| Component | Image (`reality-engine:` tag) | Port | GPU | Volumes | In configuration |
+|-----------|-------------------------------|------|-----|---------|------------------|
+| viewer | `viewer-1.0.0` (~20 GB, SuperSplat v1.27.1, SAM3) | 8086 (NodePort 30086) | 2, 3 | models, viewer-work | 1, 2, 3 |
+| rendering | `rendering-1.0.0` | 8001 | – | models | 2, 3 |
+| ollama | `ollama-1.0.0` (nemotron-mini baked in) | 11434 | yes | – | 2, 3 |
+| blueprints | `blueprints-api-1.0.0` | 8000 | – | blueprints-data | 2, 3 |
+| mongo | `mongo-7.0.15` | 27017 | – | mongo-data | 2, 3 |
+| trellis | `trellis-1.0.0` (~37 GB, TRELLIS.2-4B) | 8013 (NodePort 30813) | yes | trellis-outputs | 3 |
 
-All services communicate over `fvdb-workflow-net` (Docker bridge network).
+Viewer functions per configuration:
+
+| Function | 1 view | 2 analyze | 3 reconstruct |
+|----------|:------:|:---------:|:-------------:|
+| Orbit / fly / zoom, model picker, `/?model=` per tab | ✓ | ✓ | ✓ |
+| Flythrough playback + 30 s H.264 MP4 export | ✓ | ✓ | ✓ |
+| PLY upload / delete, orientation fix | | ✓ | ✓ |
+| SAM3 text segmentation | | ✓ | ✓ |
+| Ask AI (RAG chat), object/model metadata, Upload Info documents | | ✓ | ✓ |
+| Web crawler (site → RAG documents) | | ✓ | ✓ |
+| GARField 3D extraction | | | ✓ |
+| TRELLIS.2 mesh reconstruction | | | ✓ |
+| Cosmos 3 measurement, ArtiFixer3D+ | | | |
+
+Charts: `deploy/helm/reality-engine-{view,analyze,reconstruct}` built on the library chart
+`reality-engine-lib` (all templates and defaults). Installation: [HELM-INSTALL.md](HELM-INSTALL.md).
+
+---
+
+## 2. Development stack on the Reality Engine Spark (docker compose)
+
+Active containers (Dec 11 2026). Compose files: `docker-compose.master.yml` and `docker-compose.workflow.yml`
+in this repository; related stacks in `~/splat-blueprints`, `~/Cosms3-mcp` and `~/artifixer-service`.
+
+| Container | Image | Port | Role |
+|-----------|-------|------|------|
+| supersplat-viewer | supersplat-viewer | 8086 | **Primary UI**: SuperSplat viewer, SAM3, GARField, Ask AI, crawler, Cosmos measure, ArtiFixer jobs (`full` profile) |
+| fvdb-viewer | fvdb-training-gpu | 8085 | fVDB server-rendered viewer (legacy) |
+| fvdb-training-gpu | fvdb-training-gpu | 8000 | Gaussian splat training + workflow UI |
+| fvdb-rendering | fvdb-rendering-minimal | 8001 | PLY model service, model documents |
+| usd-pipeline | fvdb-docker-usd-pipeline | 8002 | PLY → USD |
+| colmap-processor | cuvslam-service | 8003 | Structure from motion / poses |
+| sam2-segmentation | sam2-service | 8004 | SAM-2 (used by :8085) |
+| garfield-extraction | garfield-service | 8006 | GARField (used by :8085) |
+| svo-converter, isaac-sim, isaac-lab, isaac-viewer | … | 8009–8012 | ZED SVO → ROSBAG, Isaac robotics (not in the ATC charts) |
+| trellis-reconstructor | trellis-service | 8013 | TRELLIS.2, memory-budgeted |
+| ollama-llm | ollama/ollama | 11435 | nemotron-mini for Ask AI |
+| streaming-server | omniverse-streaming-server | 8090 (host) | WebRTC USD streaming |
+| blueprints-api / -mcp / -ui / -mongo | splat-blueprints-* | 18770–18772, 17017 | Crawler, RAG references, Cosmos measurement jobs |
+| cosmos-gateway / cosmos3-mcp / cosmos-brev | … | 8093, 18765, 18767 | Cosmos 3 Reason endpoint (Brev NIM) |
+| artifixer-controller / -viewer / -mongo | … | 8092, 8089, 17018 | ArtiFixer3D+ jobs and comparison viewer |
+| registry | registry:2 | 7000 | Local image registry |
 
 ```mermaid
 graph LR
-    subgraph NET["fvdb-workflow-net (bridge)"]
-        direction TB
-        A["fvdb-viewer :8085"]
-        B["fvdb-training-gpu :8000"]
-        C["fvdb-rendering :8001"]
-        D["colmap-processor :8003"]
-        E["sam2-segmentation :8004"]
-        F["garfield-extraction :8006"]
-        G["svo-converter :8009"]
-        H["isaac-sim :8010"]
-        I["isaac-lab :8011"]
-        J["isaac-viewer :8012"]
-        K["trellis-reconstructor :8013"]
-        L["ollama-llm :11434"]
-        M["usd-pipeline :8002"]
-    end
+    U["Browser"] --> SS["supersplat-viewer :8086"]
+    U --> FV["fvdb-viewer :8085"]
+    U --> WF["training workflow :8000"]
+    U --> AV["artifixer-viewer :8089"]
+    U --> TV["trellis viewer :8013"]
 
-    subgraph HOST["Host Network"]
-        N["streaming-server :8090"]
-    end
+    SS -->|"model summaries"| RS["fvdb-rendering :8001"]
+    SS -->|"Ask AI"| OL["ollama :11435"]
+    SS -->|"reconstruct"| TR["trellis :8013"]
+    SS -->|"crawl · RAG refs · measure jobs"| BP["blueprints-api :18770"]
+    SS -->|"activity · NIM state"| CG["cosmos-gateway :8093"]
+    SS -->|"ArtiFixer jobs"| AC["artifixer-controller :8092"]
+    BP --> BM[("blueprints-mongo")]
+    BP -->|"Cosmos 3 controller"| CM["cosmos3-mcp :18765"]
+    CG --> CB["cosmos-brev :18767<br/>Brev NIM"]
+    BP -->|"import PLY"| RS
 
-    HOST ---|"host.docker.internal"| NET
+    FV --> SAM2["sam2 :8004"]
+    FV --> GF["garfield :8006"]
+    FV --> OL
+    WF --> TRN["training :8000"]
+    TRN --> CO["colmap :8003"]
+    TRN -->|"trained PLY"| MODELS[("./models")]
+    RS --> USD["usd-pipeline :8002"] --> ST["streaming :8090"]
+    AC -->|"publish PLY"| MODELS
+    MODELS -.- SS
+    MODELS -.- RS
 ```
 
-## Service Dependency Chain (Startup Order)
+---
 
-```mermaid
-graph TD
-    MD["model-downloader"] --> TRAINING["training-service"]
-    MD --> SAM2["sam2-service"]
-    TRAINING --> VIEWER["fvdb-viewer"]
-    RENDERING["rendering-service"] --> VIEWER
-    OLLAMA["ollama"] --> VIEWER
-    OLLAMA --> PULL["ollama-pull"]
-    SVO["svo-converter"] --> ISIM["isaac-sim"]
-    SVO --> ISAAC_V["isaac-viewer"]
-    ISIM --> ILAB["isaac-lab"]
-```
+## 3. Memory on the GB10
 
-## GPU Allocation
-
-| Service | GPU Requirement |
-|---------|----------------|
-| Training Service | All GPUs |
-| fVDB Viewer | All GPUs |
-| SAM-2 Segmentation | 1 GPU |
-| GARField Extraction | 1 GPU |
-| COLMAP | All GPUs |
-| Ollama LLM | All GPUs |
-| TRELLIS.2 | All GPUs |
-
-## Port Map Summary
-
-| Port | Service | Purpose |
-|------|---------|---------|
-| 7000 | Docker Registry | Local image registry |
-| 8000 | Training Service | Model training + Workflow UI |
-| 8001 | Rendering Service | PLY model rendering |
-| 8002 | USD Pipeline | PLY → USD conversion |
-| 8003 | COLMAP | Structure from Motion |
-| 8004 | SAM-2 | Object segmentation |
-| 8006 | GARField | 3D object extraction |
-| 8009 | SVO Converter | ZED X SVO → ROSBAG |
-| 8010 | ISAAC Sim | Robotics simulation |
-| 8011 | ISAAC Lab | Reinforcement learning |
-| 8012 | ISAAC Viewer | SVO → Gaussian Splat UI |
-| 8013 | TRELLIS.2 | Image → 3D reconstruction |
-| 8080 | OpenShell | NemoClaw cluster |
-| 8085 | fVDB Viewer | 3D Splat Viewer UI |
-| 8090 | Streaming Server | WebRTC 3D streaming |
-| 11435 | Ollama | LLM for RAG queries |
+GPU and CPU share 128 GB. On the development Spark, vLLM (`--gpu-memory-utilization 0.32`) and the viewers
+leave ~65 GB available. TRELLIS.2 at 1024_cascade / 4096 textures (~37 GB + load) ran the driver out of memory
+on 2026-12-11 and froze the Spark; it now runs at 512 / 2048 (~34 GB peak, measured) with a PyTorch cap,
+free-memory checks and a guard that stops the job before the system runs out. Details:
+[HELM-INSTALL.md § 8](HELM-INSTALL.md#8-memory-budget-dgx-spark-128-gb-unified-cpugpu-memory).

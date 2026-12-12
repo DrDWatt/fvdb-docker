@@ -46,6 +46,25 @@
   `projection_matrices`, `image_sizes`, `median_depths`); `supersplat-viewer/features/flythrough.py` reads them with numpy.
   The SuperSplat viewer displays splats rotated (0, 0, 180): viewer = (-x, -y, z).
 
+## WWT ATC delivery: viewer profiles, release images, Helm charts (Dec 11 2026)
+- `VIEWER_PROFILE` (`supersplat-viewer/features/profiles.py`): `view` | `analyze` | `reconstruct` (cumulative tiers)
+  | `full` (dev default: + Cosmos measure, ArtiFixer). Disabled features are not rendered and `profile_gate` answers
+  404 for their routes (`ROUTE_FEATURES`). Tests: `tests/unit/viewer_8086/test_profiles.py`.
+- Release images (linux/arm64): `deploy/images/build-and-push.sh [--no-push] [component...]` -> ECR
+  `reality-engine:<component>-1.0.0` (viewer, trellis, rendering, ollama [nemotron-mini baked], blueprints-api,
+  mongo-7.0.15). Thin layers on the compose images; builds use `--builder default` (the selected buildx builder
+  `multiarch` is a container builder that cannot see local images). Uplink to ECR measured ~4-5 MB/s.
+- Charts: `deploy/helm/reality-engine-{view,analyze,reconstruct}` on library `reality-engine-lib` (templates +
+  defaults in `_defaults.tpl`). After editing the lib: `helm dependency update deploy/helm/<chart>` (vendored tgz
+  in `charts/`, gitignored). Validate: `helm lint --strict`, `helm template | kubeconform -strict`. Push:
+  `helm package` + `helm push <tgz> oci://172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine-charts`.
+  Tools in `~/.local/bin` (helm v4.3.2, kubeconform, kind, kubectl; not on the non-login PATH).
+- Live chart test: kind cluster with `deploy/helm/ci/kind-values.yaml` (no GPU, images via `kind load`); needs
+  `sudo sysctl -w fs.inotify.max_user_instances=1024` (default 128 -> kube-proxy "too many open files").
+- Docs for ATC: `doc/DGX-SPARK-DEPLOYMENT.md`, `doc/HELM-INSTALL.md`, `doc/architecture.md`; Word versions with
+  rendered Mermaid: `python3 doc/tools/build_word.py` (needs `npm pack mermaid@12.4.0` in /tmp/mermaid-pkg);
+  docs site image `doc/Dockerfile.docs` -> `reality-engine:docs-1.0.0`.
+
 ## TRELLIS.2 (:8013, `trellis-reconstructor`, `trellis-service/`, `docker-compose.master.yml`)
 - GB10 unified memory: on 2026-12-11 two jobs at 1024_cascade/4096 ran the driver out of memory next to
   vLLM (`--gpu-memory-utilization 0.32`) - kernel `NVRM: Out of memory` at 13:57 and 18:07 - and the whole

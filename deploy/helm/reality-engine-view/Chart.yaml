@@ -1,0 +1,16 @@
+apiVersion: v2
+name: reality-engine-view
+description: "Reality Engine viewer, configuration 1 (view only): SuperSplat :8086 navigation, model picker, flythrough playback + MP4 export"
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+kubeVersion: ">=1.27.0-0"
+keywords: [gaussian-splatting, supersplat, dgx-spark, reality-engine]
+home: https://github.com/DrDWatt/fvdb-docker
+maintainers:
+  - name: Damian Watkins
+    email: damian.watkins@gmail.com
+dependencies:
+  - name: reality-engine-lib
+    version: 1.0.0
+    repository: file://../reality-engine-lib

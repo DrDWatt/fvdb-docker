@@ -1,381 +1,154 @@
-# Reality Engine - DGX Spark / GB10 Deployment Guide
+# Reality Engine — DGX Spark / GB10 Deployment Guide
+
+Version 1.0.0 · December 2026 · for the WWT Advanced Technology Center (AI Proving Ground)
 
 ## Overview
 
-This guide deploys the complete Reality Engine Gaussian Splatting Platform on an NVIDIA DGX Spark (Grace Blackwell GB10) workstation. The platform provides end-to-end 3D Gaussian Splat creation from video/photos with AI-powered segmentation, 3D extraction, and robotics integration.
+Reality Engine is a Gaussian-splatting platform: a browser viewer for large 3D Gaussian splat scenes (SuperSplat,
+port 8086) with AI functions — SAM3 segmentation, RAG chat about a scene (Ask AI), metadata and document
+uploads, a web crawler, GARField 3D extraction and TRELLIS.2 image-to-3D mesh reconstruction.
+
+It is delivered as **three Helm charts**, one per configuration, for an **NVIDIA DGX Spark** (GB10 Grace
+Blackwell, arm64, 128 GB unified CPU+GPU memory, one GPU) running Kubernetes:
+
+| Configuration | Chart | What users can do |
+|---------------|-------|-------------------|
+| 1 — View only | `reality-engine-view` | Navigate splats (orbit / fly / zoom), pick models, play the flythrough, export a 30 s H.264 MP4 |
+| 2 — Analyze | `reality-engine-analyze` | 1 + upload/delete PLYs, SAM3 segmentation, Ask AI (RAG), metadata and document uploads, web crawler |
+| 3 — Reconstruct | `reality-engine-reconstruct` | 2 + GARField 3D extraction and TRELLIS.2 mesh reconstruction |
+
+Functions outside a configuration are hidden in the viewer and disabled on the server. Cosmos 3 measurement,
+ArtiFixer3D+, the Isaac Sim / Isaac Lab / Isaac viewer services and the :8085 fVDB viewer are not part of any
+configuration.
+
+## Package contents
+
+| Document / file | Content |
+|-----------------|---------|
+| `doc/DGX-SPARK-DEPLOYMENT.md` | This guide |
+| `doc/HELM-INSTALL.md` | Step-by-step installation, configuration reference, troubleshooting, memory budget |
+| `doc/architecture.md` | Architecture: the three configurations and the development stack |
+| `deploy/helm/` | Charts: `reality-engine-lib` (shared templates/defaults) + one chart per configuration |
+| `deploy/images/` | Release image Dockerfiles and `build-and-push.sh` |
+| ECR charts | `oci://172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine-charts/<chart>` `1.0.0` |
+| ECR images | `172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine:<component>-1.0.0` |
 
 ## Prerequisites
 
-### Hardware Requirements
-- **NVIDIA DGX Spark** with GB10 (Grace Blackwell) SoC
-- **128GB Unified Memory** (shared CPU/GPU)
-- **1TB+ NVMe Storage** (images total ~120GB + data/models)
-- **Network**: 10GbE or faster recommended for data transfer
+### Hardware
+- **NVIDIA DGX Spark** (GB10) — 128 GB unified memory shared by CPU and GPU
+- **Storage**: ~75 GB for the configuration 3 images + splat files (0.2–2.5 GB per scene)
+- **Network**: the splat file is downloaded by each viewer's browser — a 2.4 GB scene takes ~40 s at 1 Gb/s and
+  ~40 min at 8 Mb/s. Wired Ethernet to the presenting laptop is recommended for demos.
 
-### Software Requirements
-- **Ubuntu 24.04** (ships with DGX Spark)
-- **NVIDIA Driver**: 570+ (pre-installed on DGX Spark)
-- **Docker**: 24.0+ with NVIDIA Container Toolkit
-- **Docker Compose**: v2.20+
-- **AWS CLI v2** (for pulling images from ECR)
+### Software
+- **DGX OS / Ubuntu 24.04 arm64** with the NVIDIA driver and NVIDIA Container Toolkit (preinstalled on DGX Spark)
+- **Kubernetes 1.27+** single node — examples use **k3s** with the `nvidia` RuntimeClass
+- **Helm** 3.8+ or 4.x, **kubectl**
+- **AWS CLI v2** with read access to the ECR repositories (credentials from the Reality Engine team)
 
-### Verify GPU Access
+## Quick start
+
+Full detail in [HELM-INSTALL.md](HELM-INSTALL.md).
+
 ```bash
-nvidia-smi
-docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu24.04 nvidia-smi
+export REGISTRY=172176423313.dkr.ecr.us-east-1.amazonaws.com
+
+# 1. Kubernetes with the NVIDIA runtime (k3s) — HELM-INSTALL.md § 1.1
+curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=v1.33.6+k3s1 sh -
+kubectl get runtimeclass nvidia      # create it if missing (HELM-INSTALL.md § 1.1)
+
+# 2. Namespace + ECR pull secret (refresh every 12 h before installs/upgrades)
+kubectl create namespace reality-engine
+kubectl -n reality-engine create secret docker-registry ecr-pull --docker-server=$REGISTRY \
+  --docker-username=AWS --docker-password="$(aws ecr get-login-password --region us-east-1)"
+
+# 3. Helm registry login
+aws ecr get-login-password --region us-east-1 | helm registry login --username AWS --password-stdin $REGISTRY
+
+# 4. Install ONE configuration (release name "re" keeps the splat volume when switching)
+helm install re oci://$REGISTRY/reality-engine-charts/reality-engine-view --version 1.0.0 -n reality-engine
+#   or reality-engine-analyze / reality-engine-reconstruct
+
+# 5. Wait, add a splat, open the viewer
+kubectl -n reality-engine get pods -w
+POD=$(kubectl -n reality-engine get pod -l app.kubernetes.io/component=viewer -o name)
+kubectl -n reality-engine cp scene.ply ${POD#pod/}:/app/splat-models/scene.ply
+# Browser: http://<spark-ip>:30086/?model=scene.ply
 ```
+
+Verify: `kubectl -n reality-engine exec deploy/re-viewer -- curl -s localhost:8086/health` shows
+`"status":"healthy"` and the configuration's `profile`.
+
+## Service access
+
+| Service | URL | Configuration |
+|---------|-----|---------------|
+| Viewer | `http://<spark-ip>:30086/` (one splat per tab: `/?model=<file>.ply`) | 1, 2, 3 |
+| Viewer API docs | `http://<spark-ip>:30086/api` | 1, 2, 3 |
+| TRELLIS.2 viewer / API | `http://<spark-ip>:30813/viewer/<job>`, `/api` | 3 |
+
+All other services are internal (ClusterIP).
+
+## ECR image tags (linux/arm64)
+
+Repository: `172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine`
+
+| Tag | Component | Size | Configurations |
+|-----|-----------|------|----------------|
+| `viewer-1.0.0` | SuperSplat viewer :8086 (SAM3, GARField extraction, RAG, crawler client) | ~20 GB | 1, 2, 3 |
+| `rendering-1.0.0` | PLY model service :8001 (model documents) | ~0.4 GB | 2, 3 |
+| `ollama-1.0.0` | Ollama 0.16.2 + nemotron-mini | ~8 GB | 2, 3 |
+| `blueprints-api-1.0.0` | Splat Blueprints API :8000 (web crawler, RAG references) | ~0.3 GB | 2, 3 |
+| `mongo-7.0.15` | MongoDB 7.0.15 | ~0.7 GB | 2, 3 |
+| `trellis-1.0.0` | TRELLIS.2 :8013 (512 pipeline, memory-budgeted) | ~37 GB | 3 |
+
+Total download: configuration 1 ~20 GB, 2 ~30 GB, 3 ~67 GB.
+
+## Memory (128 GB unified)
+
+CPU and GPU share the same memory: a GPU job that runs it out can make the whole Spark unresponsive. The charts
+set memory limits on every component, and TRELLIS.2 checks free memory before loading and generating, caps
+PyTorch at 24 GB and stops a job if the system falls below 12 GB free. Measured TRELLIS.2 job: 4 min, 34 GB
+free at the lowest point. Run configuration 3 without other large GPU services (e.g. vLLM).
+See [HELM-INSTALL.md § 8](HELM-INSTALL.md#8-memory-budget-dgx-spark-128-gb-unified-cpugpu-memory).
+
+## Maintenance
+
+```bash
+kubectl -n reality-engine get pods                              # status
+kubectl -n reality-engine logs deploy/re-viewer --tail 100      # logs (viewer|rendering|ollama|blueprints|mongo|trellis)
+kubectl -n reality-engine rollout restart deploy/re-viewer      # restart one component
+helm upgrade re oci://$REGISTRY/reality-engine-charts/<chart> --version <new> -n reality-engine
+helm uninstall re -n reality-engine                             # keeps the data volumes
+```
+
+## Troubleshooting (short)
+
+| Symptom | Fix |
+|---------|-----|
+| `ImagePullBackOff` | ECR token expired — refresh `ecr-pull`, delete the pod |
+| GPU pod fails with `no runtime for "nvidia"` | Create the `nvidia` RuntimeClass / configure the NVIDIA Container Toolkit for containerd |
+| Black canvas with "Downloading … ETA" | The browser is still downloading the splat; wait or use a faster network |
+| A function is missing in the viewer | It is not part of the installed configuration (`profile` in `/health`) |
+| TRELLIS job "Not enough free memory" | Stop other GPU services and resubmit |
+
+More: [HELM-INSTALL.md § 7](HELM-INSTALL.md#7-troubleshooting).
 
 ---
 
-## Step 1: Install AWS CLI and Authenticate
+## Appendix — development stack (docker compose)
+
+The Reality Engine team's Spark runs the full development stack with docker compose
+(`docker-compose.master.yml`, `docker-compose.workflow.yml`; architecture in
+[architecture.md § 2](architecture.md#2-development-stack-on-the-reality-engine-spark-docker-compose)).
+It includes services not shipped to ATC (training / COLMAP pipeline, Cosmos 3, ArtiFixer3D+, Isaac). The
+viewer runs there with `VIEWER_PROFILE=full`; set `VIEWER_PROFILE` to `view`, `analyze` or `reconstruct`
+in `docker-compose.workflow.yml` to reproduce an ATC configuration locally:
 
 ```bash
-# Install AWS CLI v2 (aarch64)
-curl "https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip" -o /tmp/awscliv2.zip
-unzip /tmp/awscliv2.zip -d /tmp/aws-install
-sudo /tmp/aws-install/aws/install
-rm -rf /tmp/awscliv2.zip /tmp/aws-install
-
-# Configure credentials
-aws configure
-# Enter:
-#   AWS Access Key ID: <provided by admin>
-#   AWS Secret Access Key: <provided by admin>
-#   Default region: us-east-1
-#   Output format: json
-
-# Verify access
-aws sts get-caller-identity
+git clone https://github.com/DrDWatt/fvdb-docker.git && cd fvdb-docker
+docker compose -f docker-compose.master.yml up -d trellis-service rendering-service ollama
+docker compose -f docker-compose.workflow.yml up -d supersplat-viewer
+curl -s localhost:8086/health
 ```
-
----
-
-## Step 2: Login to ECR and Pull Images
-
-```bash
-# Authenticate Docker with ECR
-aws ecr get-login-password --region us-east-1 | \
-  docker login --username AWS --password-stdin 172176423313.dkr.ecr.us-east-1.amazonaws.com
-
-# Set registry variable
-export ECR=172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine
-
-# Pull all service images
-docker pull $ECR:training-gpu
-docker pull $ECR:rendering
-docker pull $ECR:usd-pipeline
-docker pull $ECR:colmap
-docker pull $ECR:sam2
-docker pull $ECR:garfield
-docker pull $ECR:svo-converter
-docker pull $ECR:isaac-sim
-docker pull $ECR:isaac-lab
-docker pull $ECR:isaac-viewer
-docker pull $ECR:streaming-server
-docker pull $ECR:trellis
-
-# Pull third-party images
-docker pull ollama/ollama:latest
-docker pull curlimages/curl:latest
-docker pull registry:2
-```
-
----
-
-## Step 3: Retag Images for Local Use
-
-```bash
-export ECR=172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine
-
-docker tag $ECR:training-gpu fvdb-training-gpu:latest
-docker tag $ECR:rendering fvdb-rendering-minimal:latest
-docker tag $ECR:usd-pipeline fvdb-docker-usd-pipeline:latest
-docker tag $ECR:colmap colmap-service:latest
-docker tag $ECR:sam2 sam2-service:latest
-docker tag $ECR:garfield garfield-service:latest
-docker tag $ECR:svo-converter svo-rosbag-converter:latest
-docker tag $ECR:isaac-sim isaac-sim-service:latest
-docker tag $ECR:isaac-lab isaac-lab-service:latest
-docker tag $ECR:isaac-viewer isaac-viewer:latest
-docker tag $ECR:streaming-server omniverse-streaming-server:latest
-docker tag $ECR:trellis trellis-service:latest
-```
-
----
-
-## Step 4: Clone the Repository
-
-```bash
-cd ~
-git clone https://github.com/DrDWatt/fvdb-docker.git
-cd fvdb-docker
-git checkout main
-```
-
----
-
-## Step 5: Create Data Directories
-
-```bash
-cd ~/fvdb-docker
-
-# Create all required data directories
-mkdir -p colmap-data/{uploads,processing,outputs,temp}
-mkdir -p sam2-data/{uploads,outputs,models,cache}
-mkdir -p garfield-data/{outputs,cache}
-mkdir -p isaac-data/{svo-uploads,rosbags,scenes,sim-outputs,viewer-outputs,frames,checkpoints,logs,lab-outputs}
-mkdir -p trellis-data/{outputs,cache}
-mkdir -p ollama-data
-mkdir -p usd-outputs
-mkdir -p models uploads outputs
-mkdir -p cache/torch
-```
-
----
-
-## Step 6: Set Up Python Environment for Training
-
-The training service and fVDB viewer require a host Python environment with CUDA-accelerated packages.
-
-```bash
-# Install miniforge (if not present)
-curl -L -O "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh"
-bash Miniforge3-$(uname)-$(uname -m).sh -b -p $HOME/miniforge3
-eval "$($HOME/miniforge3/bin/conda shell.bash hook)"
-
-# Create fvdb environment
-conda create -n fvdb python=3.12 -y
-conda activate fvdb
-
-# Install PyTorch with CUDA 12.6 (match DGX Spark driver)
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126
-
-# Install Gaussian Splatting dependencies
-pip install plyfile numpy scipy pillow tqdm
-pip install fastapi uvicorn python-multipart aiofiles requests
-pip install gsplat nerfstudio
-
-# Clone and install fvdb-reality-capture
-cd ~
-git clone https://github.com/DrDWatt/fvdb-reality-capture.git
-```
-
----
-
-## Step 7: Configure Environment Variables
-
-Create `.env` file in the project root:
-
-```bash
-cat > ~/fvdb-docker/.env << 'EOF'
-# HuggingFace token (required for TRELLIS model download)
-HF_TOKEN=<your_huggingface_token>
-
-# CUDA configuration (DGX Spark GB10)
-CUDA_HOME=/usr/local/cuda
-TORCH_CUDA_ARCH_LIST=10.0
-
-# Service URLs (internal Docker network)
-TRAINING_SERVICE_URL=http://fvdb-training-gpu:8000
-RENDERING_SERVICE_URL=http://fvdb-rendering:8001
-SAM2_SERVICE_URL=http://sam2-segmentation:8004
-OLLAMA_URL=http://ollama-llm:11434
-EOF
-```
-
----
-
-## Step 8: Update Docker Compose Paths
-
-Edit `docker-compose.master.yml` to match DGX Spark paths:
-
-```bash
-# Replace host Python environment path
-sed -i "s|/home/dwatkins3/miniforge3/envs/fvdb|$HOME/miniforge3/envs/fvdb|g" docker-compose.master.yml
-
-# Replace reality-capture path
-sed -i "s|/home/dwatkins3/fvdb-reality-capture|$HOME/fvdb-reality-capture|g" docker-compose.master.yml
-
-# Replace CUDA path (DGX Spark uses /usr/local/cuda)
-sed -i "s|/usr/local/cuda-13.0|/usr/local/cuda|g" docker-compose.master.yml
-```
-
----
-
-## Step 9: Launch the Platform
-
-```bash
-cd ~/fvdb-docker
-
-# Start all services
-docker compose -f docker-compose.master.yml up -d
-
-# Monitor startup (wait for all services to be healthy)
-watch docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
-```
-
-Expected startup time: ~3-5 minutes for all services to reach healthy state.
-
----
-
-## Step 10: Verify Deployment
-
-```bash
-# Check all services are healthy
-docker ps --format "table {{.Names}}\t{{.Status}}" | grep -c healthy
-
-# Test API endpoints
-curl -s http://localhost:8000/health | jq .
-curl -s http://localhost:8085/health | jq .
-curl -s http://localhost:8012/health | jq .
-curl -s http://localhost:8003/health | jq .
-curl -s http://localhost:8004/health | jq .
-```
-
----
-
-## Service Access
-
-| Service | URL | Description |
-|---------|-----|-------------|
-| **fVDB Viewer** | http://localhost:8085 | 3D Gaussian Splat Viewer with segmentation |
-| **Training Workflow** | http://localhost:8000/workflow | Video/Photo → Gaussian Splat pipeline |
-| **ISAAC Viewer** | http://localhost:8012 | SVO → Gaussian Splat workflow |
-| **Training API** | http://localhost:8000/api | Training service Swagger docs |
-| **COLMAP API** | http://localhost:8003/docs | Structure from Motion API |
-| **SAM-2 API** | http://localhost:8004/docs | Segmentation API |
-| **GARField API** | http://localhost:8006/docs | 3D extraction API |
-| **TRELLIS Viewer** | http://localhost:8013/api | Image → 3D mesh API |
-| **Ollama** | http://localhost:11435 | LLM for RAG queries |
-
----
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                    DGX Spark / GB10 (aarch64)                        │
-│                    128GB Unified Memory                              │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                     │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐                │
-│  │ fVDB Viewer │  │  Training   │  │   ISAAC     │  ← Customer UIs │
-│  │   :8085     │  │  Workflow   │  │  Viewer     │                 │
-│  │             │  │ :8000/wflow │  │   :8012     │                 │
-│  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘                │
-│         │                 │                 │                        │
-│  ┌──────┴─────────────────┴─────────────────┴──────┐               │
-│  │              Docker Bridge Network               │               │
-│  │            (fvdb-workflow-net)                    │               │
-│  └──────┬────────┬────────┬────────┬────────┬──────┘               │
-│         │        │        │        │        │                       │
-│  ┌──────┴──┐ ┌───┴───┐ ┌──┴──┐ ┌───┴──┐ ┌──┴───┐                 │
-│  │ Training│ │COLMAP │ │SAM-2│ │GARFld│ │Ollama│  ← AI/ML         │
-│  │  :8000  │ │ :8003 │ │:8004│ │:8006 │ │:11434│                  │
-│  └─────────┘ └───────┘ └─────┘ └──────┘ └──────┘                  │
-│                                                                     │
-│  ┌─────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐         │
-│  │Rendering│ │  USD   │ │TRELLIS │ │  SVO   │ │Streaming│ ← Infra │
-│  │  :8001  │ │ :8002  │ │ :8013  │ │ :8009  │ │ :8090   │         │
-│  └─────────┘ └────────┘ └────────┘ └────────┘ └─────────┘         │
-│                                                                     │
-│  ┌───────────────────────────────────────────────────────┐         │
-│  │              Shared Volumes (NVMe)                     │         │
-│  │  ./models  ./colmap-data  ./isaac-data  ./cache       │         │
-│  └───────────────────────────────────────────────────────┘         │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## GPU Memory Usage (Typical)
-
-| Service | VRAM (Approx) | Notes |
-|---------|---------------|-------|
-| Training | 8-16 GB | During active training |
-| SAM-2 | 4-6 GB | When loaded |
-| GARField | 4-6 GB | During extraction |
-| Ollama (nemotron-mini) | 4-6 GB | When model loaded |
-| TRELLIS | 6-10 GB | During reconstruction |
-| fVDB Viewer | 2-4 GB | For rendering |
-| **Total Peak** | **~40 GB** | All services active simultaneously |
-
-The GB10's 128GB unified memory ensures all services can run concurrently without OOM issues.
-
----
-
-## Maintenance Commands
-
-```bash
-# Restart a single service
-docker restart <container-name>
-
-# View logs
-docker logs -f fvdb-viewer --tail 100
-
-# Stop everything
-docker compose -f docker-compose.master.yml down
-
-# Update from ECR (after new images are pushed)
-aws ecr get-login-password --region us-east-1 | \
-  docker login --username AWS --password-stdin 172176423313.dkr.ecr.us-east-1.amazonaws.com
-docker compose -f docker-compose.master.yml pull
-docker compose -f docker-compose.master.yml up -d
-
-# Clean unused images
-docker image prune -f
-```
-
----
-
-## Troubleshooting
-
-### Service won't start
-```bash
-docker logs <container-name> --tail 50
-```
-
-### GPU not accessible
-```bash
-# Verify NVIDIA runtime
-docker info | grep -i runtime
-# Should show: nvidia
-
-# Test GPU access
-docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu24.04 nvidia-smi
-```
-
-### ECR login expired (tokens last 12 hours)
-```bash
-aws ecr get-login-password --region us-east-1 | \
-  docker login --username AWS --password-stdin 172176423313.dkr.ecr.us-east-1.amazonaws.com
-```
-
-### Out of disk space
-```bash
-docker system df
-docker system prune -a --volumes  # WARNING: removes all unused data
-```
-
----
-
-## ECR Image Tags Reference
-
-All images are stored in: `172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine`
-
-| Tag | Service | Size |
-|-----|---------|------|
-| `training-gpu` | Training + fVDB Viewer | ~19 GB |
-| `rendering` | PLY Model Rendering | ~441 MB |
-| `usd-pipeline` | PLY → USD Conversion | ~368 MB |
-| `colmap` | Structure from Motion | ~1.56 GB |
-| `sam2` | SAM-2 Segmentation | ~23.3 GB |
-| `garfield` | GARField 3D Extraction | ~22.9 GB |
-| `svo-converter` | SVO → ROSBAG | ~12.3 GB |
-| `isaac-sim` | ISAAC Sim | ~191 MB |
-| `isaac-lab` | ISAAC Lab | ~191 MB |
-| `isaac-viewer` | ISAAC Viewer UI | ~759 MB |
-| `streaming-server` | WebRTC Streaming | ~2 GB |
-| `trellis` | TRELLIS.2 3D Reconstruction | ~37 GB |
-
-**Total storage required**: ~120 GB

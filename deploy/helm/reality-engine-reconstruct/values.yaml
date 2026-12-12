@@ -1,0 +1,44 @@
+# Reality Engine — configuration 3: RECONSTRUCT
+# Analyze features plus GARField 3D extraction (segmented gaussians -> .ply) and TRELLIS.2 image-to-3D mesh
+# reconstruction (GLB with PBR textures). Hidden and disabled: Cosmos measurement, ArtiFixer.
+# Components: everything in analyze + trellis (GPU, memory-budgeted: 512 pipeline / 2048 textures, fails a job
+# instead of exhausting the Spark's unified memory).
+# All keys and defaults: doc/HELM-INSTALL.md (defaults live in the reality-engine-lib chart).
+
+global:
+  imageRegistry: 172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine
+  imagePullSecrets:
+    - name: ecr-pull
+  storageClass: ""
+  gpu:
+    mode: runtimeClass
+    runtimeClassName: nvidia
+
+viewer:
+  profile: reconstruct
+  gpu: true
+  service:
+    type: NodePort
+    nodePort: 30086
+
+models:
+  hostPath: ""
+  existingClaim: ""
+  size: 500Gi
+
+rendering:
+  enabled: true
+
+ollama:
+  enabled: true
+
+blueprints:
+  enabled: true
+  project: reality-engine
+
+trellis:
+  enabled: true
+  service:
+    type: NodePort            # the viewer's "View 3D" link opens <viewer host>:30813/viewer/<job>
+    nodePort: 30813
+  env: {}                     # e.g. TRELLIS_PIPELINE_TYPE: 1024_cascade, TRELLIS_TEXTURE_SIZE: "4096" (only with no other GPU service running)

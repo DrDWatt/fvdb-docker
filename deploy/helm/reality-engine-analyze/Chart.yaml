@@ -1,0 +1,16 @@
+apiVersion: v2
+name: reality-engine-analyze
+description: "Reality Engine viewer, configuration 2 (analyze): view + PLY upload, SAM3 segmentation, Ask AI (RAG), metadata uploads, web crawler"
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+kubeVersion: ">=1.27.0-0"
+keywords: [gaussian-splatting, supersplat, dgx-spark, reality-engine]
+home: https://github.com/DrDWatt/fvdb-docker
+maintainers:
+  - name: Damian Watkins
+    email: damian.watkins@gmail.com
+dependencies:
+  - name: reality-engine-lib
+    version: 1.0.0
+    repository: file://../reality-engine-lib

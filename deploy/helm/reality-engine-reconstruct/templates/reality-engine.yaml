@@ -1,0 +1,2 @@
+{{- /* All resources come from the shared library chart (reality-engine-lib). */ -}}
+{{ include "re.all" . }}

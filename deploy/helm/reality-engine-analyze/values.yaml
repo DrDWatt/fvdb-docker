@@ -1,0 +1,37 @@
+# Reality Engine — configuration 2: ANALYZE
+# View-only features plus: PLY upload/delete and orientation fixes, SAM3 segmentation, Ask AI (RAG chat with
+# nemotron-mini via Ollama), object/model metadata and document uploads (Upload Info), web crawler.
+# Hidden and disabled: GARField, TRELLIS, Cosmos measurement, ArtiFixer.
+# Components: viewer (GPU, SAM3), rendering (model documents), ollama (GPU), blueprints API + MongoDB (crawler).
+# All keys and defaults: doc/HELM-INSTALL.md (defaults live in the reality-engine-lib chart).
+
+global:
+  imageRegistry: 172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine
+  imagePullSecrets:
+    - name: ecr-pull
+  storageClass: ""
+  gpu:
+    mode: runtimeClass        # GPU pods share the Spark's GPU via the "nvidia" RuntimeClass
+    runtimeClassName: nvidia
+
+viewer:
+  profile: analyze
+  gpu: true
+  service:
+    type: NodePort
+    nodePort: 30086
+
+models:
+  hostPath: ""
+  existingClaim: ""
+  size: 500Gi
+
+rendering:
+  enabled: true
+
+ollama:
+  enabled: true
+
+blueprints:
+  enabled: true
+  project: reality-engine

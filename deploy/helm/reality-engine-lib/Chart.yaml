@@ -1,0 +1,10 @@
+apiVersion: v2
+name: reality-engine-lib
+description: Shared templates and defaults for the Reality Engine viewer charts (view / analyze / reconstruct)
+type: library
+version: 1.0.0
+appVersion: "1.0.0"
+keywords: [gaussian-splatting, supersplat, sam3, trellis, dgx-spark]
+maintainers:
+  - name: Damian Watkins
+    email: damian.watkins@gmail.com

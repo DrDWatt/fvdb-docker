@@ -1,0 +1,6 @@
+dependencies:
+- name: reality-engine-lib
+  repository: file://../reality-engine-lib
+  version: 1.0.0
+digest: sha256:f26506e41b6c6c4b06a0f7635b1d8d6abc1c18a6c183374d743695e9d7a6de49
+generated: "2026-12-11T19:51:27.008643872-05:00"

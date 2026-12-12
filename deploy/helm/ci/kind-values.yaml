@@ -1,0 +1,25 @@
+# Overrides for a chart smoke test on a local kind cluster (no GPU, images preloaded with `kind load`).
+# Not for the DGX Spark: there the charts' own values (GPU via the nvidia RuntimeClass) apply.
+#   helm install re deploy/helm/reality-engine-analyze -f deploy/helm/ci/kind-values.yaml
+global:
+  imagePullSecrets: []
+  imagePullPolicy: Never
+viewer:
+  gpu: false
+  work: {size: 1Gi}
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+models:
+  size: 5Gi
+ollama:
+  gpu: false
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+blueprints:
+  data: {size: 1Gi}
+  mongo: {size: 1Gi}
+trellis:
+  gpu: false
+  outputs: {size: 1Gi}
+  resources:
+    requests: {cpu: 100m, memory: 512Mi}

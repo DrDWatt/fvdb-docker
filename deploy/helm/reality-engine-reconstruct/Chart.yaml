@@ -1,0 +1,16 @@
+apiVersion: v2
+name: reality-engine-reconstruct
+description: "Reality Engine viewer, configuration 3 (reconstruct): analyze + GARField 3D extraction + TRELLIS.2 mesh reconstruction"
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+kubeVersion: ">=1.27.0-0"
+keywords: [gaussian-splatting, supersplat, dgx-spark, reality-engine]
+home: https://github.com/DrDWatt/fvdb-docker
+maintainers:
+  - name: Damian Watkins
+    email: damian.watkins@gmail.com
+dependencies:
+  - name: reality-engine-lib
+    version: 1.0.0
+    repository: file://../reality-engine-lib

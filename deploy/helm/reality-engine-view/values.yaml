@@ -1,0 +1,25 @@
+# Reality Engine — configuration 1: VIEW ONLY
+# SuperSplat :8086 viewer: navigation, model picker, flythrough playback + 30 s MP4 export.
+# Hidden and disabled: upload/delete, segmentation, Ask AI, metadata, crawler, GARField, TRELLIS,
+# Cosmos measurement, ArtiFixer. No GPU needed (splats render in the user's browser).
+# All keys and defaults: doc/HELM-INSTALL.md (defaults live in the reality-engine-lib chart).
+
+global:
+  imageRegistry: 172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine
+  imagePullSecrets:
+    - name: ecr-pull
+  storageClass: ""
+
+viewer:
+  profile: view
+  gpu: false
+  service:
+    type: NodePort
+    nodePort: 30086
+
+# Where the .ply splats live (read by the viewer). Set hostPath to use a directory on the Spark,
+# or existingClaim for a PVC you manage; otherwise a new PVC of `size` is created (kept on uninstall).
+models:
+  hostPath: ""
+  existingClaim: ""
+  size: 500Gi

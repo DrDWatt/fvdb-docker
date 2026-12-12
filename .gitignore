@@ -97,3 +97,7 @@ Thumbs.db
 
 # cuVSLAM binary packages (too large for git, must be copied manually)
 cuvslam-service/pycuvslam/
+deploy/images/build-*.log
+
+# Helm: vendored library chart (rebuilt by `helm dependency build`), release build logs
+deploy/helm/*/charts/
