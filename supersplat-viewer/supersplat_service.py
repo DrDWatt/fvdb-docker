@@ -42,8 +42,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 
-from features import (artifixer_jobs, cosmos_activity, flythrough, measure, model_files, orient_override, rag_crawl,
-                      rag_metadata, segment_match)
+from features import (artifixer_jobs, cosmos_activity, flythrough, measure, model_files, orient_override, profiles,
+                      rag_crawl, rag_metadata, segment_match)
 from viewer_common.camera_path import MIN_VIDEO_SECONDS
 
 # ---------------------------------------------------------------------------
@@ -58,6 +58,8 @@ OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "/app/outputs"))
 CACHE_DIR = Path(os.environ.get("CACHE_DIR", "/app/cache"))
 SAM3_MODEL_DIR = Path(os.environ.get("SAM3_MODEL_DIR", "/app/models/sam3"))
 TRELLIS_URL = os.environ.get("TRELLIS_URL", "http://trellis-reconstructor:8013")
+# Feature tier of this deployment (features/profiles.py): view | analyze | reconstruct | full (local dev)
+VIEWER_PROFILE, FEATURES = profiles.resolve(os.environ.get("VIEWER_PROFILE"))
 
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -78,6 +80,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def profile_gate(request, call_next):
+    """APIs of features outside VIEWER_PROFILE answer 404: hidden in the UI and unreachable."""
+    feature = profiles.blocked(FEATURES, request.method, request.url.path)
+    if feature:
+        return JSONResponse(status_code=404, content={
+            "detail": f"'{feature}' is not available in the '{VIEWER_PROFILE}' viewer configuration"})
+    return await call_next(request)
 
 # ---------------------------------------------------------------------------
 # Global state
@@ -243,6 +255,61 @@ def build_viewer_html(model: str = "") -> str:
     model_options = "\n".join(
         f'<option value="{escape(m)}"{" selected" if m == first_model else ""}>{escape(m)}</option>' for m in models
     )
+    # Only enabled features (VIEWER_PROFILE) reach the page: their controls, sections and JS modules
+    on = lambda feature: feature in FEATURES  # noqa: E731
+    upload_buttons = ('<button class="btn-purple" onclick="document.getElementById(\'ply-upload\').click()">⬆️ Upload</button>\n'
+                      '                <button class="btn-danger" onclick="deleteModel()">🗑️ Delete</button>') if on("upload") else ""
+    upload_input = ('<input type="file" id="ply-upload" accept=".ply" style="display:none" onchange="uploadPlyFile(this)"/>\n'
+                    '            <div id="upload-progress">\n'
+                    '                <div class="progress-bar-bg"><div class="progress-bar-fill" id="upload-bar"></div></div>\n'
+                    '                <div class="progress-label" id="upload-label">Uploading...</div>\n'
+                    '            </div>') if on("upload") else ""
+    orient_controls = """<div class="btn-row" title="Turn the model about your current view direction; saved for this file">
+                <button id="orient-flip" class="btn-purple">⤓ Flip</button>
+                <button id="orient-left" class="btn-purple">↺ 90°</button>
+                <button id="orient-right" class="btn-purple">↻ 90°</button>
+                <button id="orient-reset" class="btn-danger">Reset</button>
+            </div>
+            <p class="status-text" id="orient-status">Orientation…</p>""" if on("orientation") else ""
+    measure_section = ('<!-- Cosmos 3 equation-based measurement (/web/measure.js; activity: /web/cosmos_activity.js) -->\n'
+                       '        <div class="ctrl-section" id="measure-section"></div>') if on("measure") else ""
+    artifixer_section = ('<!-- ArtiFixer3D+ jobs on the loaded PLY (/web/artifixer.js) -->\n'
+                         '        <div class="ctrl-section" id="artifixer-section"></div>') if on("artifixer") else ""
+    segmentation_section = """<!-- SAM3 Segmentation -->
+        <div class="ctrl-section">
+            <h3>2D Segmentation (SAM3)</h3>
+            <p class="status-text" id="seg-status">Click on viewer to segment objects with text or click</p>
+            <input type="text" id="seg-prompt" placeholder="Text prompt (e.g. 'car', 'building')"
+                   style="width:100%;margin-top:6px;padding:6px 10px;border-radius:6px;border:1px solid #333;background:#1a1a2e;color:#e0e0e0;font-size:12px;"/>
+            <div class="btn-row">
+                <button class="btn-primary" onclick="segmentWithText()">🔍 Segment</button>
+                <button onclick="clearSegmentation()">Clear</button>
+            </div>
+            <div id="seg-object-list" style="max-height:140px;overflow-y:auto;margin-top:6px;"></div>
+        </div>""" if on("segmentation") else ""
+    garfield_section = """<!-- 3D Extraction (GARField-style) -->
+        <div class="ctrl-section">
+            <h3>3D Extraction (GARField)</h3>
+            <p class="status-text" id="extract-status">Segment an object first, then extract 3D</p>
+            <div class="btn-row">
+                <button class="btn-primary" id="extract-btn" onclick="extract3D()" disabled>Extract 3D</button>
+                <button onclick="clearExtractions()">Clear</button>
+            </div>
+            <div id="extraction-list"></div>
+        </div>""" if on("garfield") else ""
+    trellis_section = """<!-- TRELLIS Reconstruction -->
+        <div class="ctrl-section">
+            <h3>3D Reconstruction (TRELLIS.2)</h3>
+            <p class="status-text" id="trellis-status">Extract a 3D object first, then reconstruct mesh</p>
+            <div class="btn-row">
+                <button class="btn-purple" id="trellis-btn" onclick="reconstructTrellis()" disabled>🔮 Reconstruct</button>
+            </div>
+        </div>""" if on("trellis") else ""
+    modules = [("flythrough.js", "flythrough"), ("rag.js", "rag"), ("measure.js", "measure"),
+               ("cosmos_activity.js", "measure"), ("artifixer.js", "artifixer"), ("loading.js", "navigation"),
+               ("orient.js", "orientation"), ("crawl.js", "crawl"), ("segment_match.js", "segmentation")]
+    module_scripts = "\n    ".join(f'<script src="/web/{js}"></script>' for js, feature in modules if on(feature))
+    viewer_config = json.dumps({"profile": VIEWER_PROFILE, "features": sorted(FEATURES)})
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -571,68 +638,28 @@ def build_viewer_html(model: str = "") -> str:
             </select>
             <div class="btn-row">
                 <button class="btn-success" onclick="refreshModels()">🔄 Refresh</button>
-                <button class="btn-purple" onclick="document.getElementById('ply-upload').click()">⬆️ Upload</button>
-                <button class="btn-danger" onclick="deleteModel()">🗑️ Delete</button>
+                {upload_buttons}
             </div>
-            <div class="btn-row" title="Turn the model about your current view direction; saved for this file">
-                <button id="orient-flip" class="btn-purple">⤓ Flip</button>
-                <button id="orient-left" class="btn-purple">↺ 90°</button>
-                <button id="orient-right" class="btn-purple">↻ 90°</button>
-                <button id="orient-reset" class="btn-danger">Reset</button>
-            </div>
-            <p class="status-text" id="orient-status">Orientation…</p>
-            <input type="file" id="ply-upload" accept=".ply" style="display:none" onchange="uploadPlyFile(this)"/>
+            {orient_controls}
             <div id="progress-container">
                 <div class="progress-bar-bg"><div class="progress-bar-fill" id="load-progress"></div></div>
                 <div class="progress-label" id="load-label">Loading...</div>
             </div>
-            <div id="upload-progress">
-                <div class="progress-bar-bg"><div class="progress-bar-fill" id="upload-bar"></div></div>
-                <div class="progress-label" id="upload-label">Uploading...</div>
-            </div>
+            {upload_input}
         </div>
 
-        <!-- Cosmos 3 equation-based measurement (rendered by /web/measure.js; activity by /web/cosmos_activity.js) -->
-        <div class="ctrl-section" id="measure-section"></div>
+        {measure_section}
 
-        <!-- ArtiFixer3D+ jobs on the loaded PLY (rendered by /web/artifixer.js) -->
-        <div class="ctrl-section" id="artifixer-section"></div>
+        {artifixer_section}
 
         <!-- Flythrough + MP4 export (rendered by /web/flythrough.js) -->
         <div class="ctrl-section" id="flythrough-section"></div>
 
-        <!-- SAM3 Segmentation -->
-        <div class="ctrl-section">
-            <h3>2D Segmentation (SAM3)</h3>
-            <p class="status-text" id="seg-status">Click on viewer to segment objects with text or click</p>
-            <input type="text" id="seg-prompt" placeholder="Text prompt (e.g. 'car', 'building')"
-                   style="width:100%;margin-top:6px;padding:6px 10px;border-radius:6px;border:1px solid #333;background:#1a1a2e;color:#e0e0e0;font-size:12px;"/>
-            <div class="btn-row">
-                <button class="btn-primary" onclick="segmentWithText()">🔍 Segment</button>
-                <button onclick="clearSegmentation()">Clear</button>
-            </div>
-            <div id="seg-object-list" style="max-height:140px;overflow-y:auto;margin-top:6px;"></div>
-        </div>
+        {segmentation_section}
 
-        <!-- 3D Extraction (GARField-style) -->
-        <div class="ctrl-section">
-            <h3>3D Extraction (GARField)</h3>
-            <p class="status-text" id="extract-status">Segment an object first, then extract 3D</p>
-            <div class="btn-row">
-                <button class="btn-primary" id="extract-btn" onclick="extract3D()" disabled>Extract 3D</button>
-                <button onclick="clearExtractions()">Clear</button>
-            </div>
-            <div id="extraction-list"></div>
-        </div>
+        {garfield_section}
 
-        <!-- TRELLIS Reconstruction -->
-        <div class="ctrl-section">
-            <h3>3D Reconstruction (TRELLIS.2)</h3>
-            <p class="status-text" id="trellis-status">Extract a 3D object first, then reconstruct mesh</p>
-            <div class="btn-row">
-                <button class="btn-purple" id="trellis-btn" onclick="reconstructTrellis()" disabled>🔮 Reconstruct</button>
-            </div>
-        </div>
+        {trellis_section}
 
         <!-- Info -->
         <div class="ctrl-section">
@@ -643,16 +670,8 @@ def build_viewer_html(model: str = "") -> str:
     </div>
 
     <!-- Flythrough/MP4 export and metadata linking + RAG query modules -->
-    <script>window.FLY_MIN_SECONDS = {MIN_VIDEO_SECONDS};</script>
-    <script src="/web/flythrough.js"></script>
-    <script src="/web/rag.js"></script>
-    <script src="/web/measure.js"></script>
-    <script src="/web/cosmos_activity.js"></script>
-    <script src="/web/artifixer.js"></script>
-    <script src="/web/loading.js"></script>
-    <script src="/web/orient.js"></script>
-    <script src="/web/crawl.js"></script>
-    <script src="/web/segment_match.js"></script>
+    <script>window.FLY_MIN_SECONDS = {MIN_VIDEO_SECONDS}; window.VIEWER_CONFIG = {viewer_config};</script>
+    {module_scripts}
     <script>
         // ===================================================================
         // State
@@ -662,6 +681,8 @@ def build_viewer_html(model: str = "") -> str:
         let selectedMaskIndex = null;
         let lastExtraction = null;
         const panelEl = document.getElementById('controls-panel');
+        // Buttons of optional sections (GARField / TRELLIS) may be absent in this viewer configuration
+        const setDisabled = (id, value) => {{ const el = document.getElementById(id); if (el) el.disabled = value; }};
 
         // ===================================================================
         // Panel toggle
@@ -697,7 +718,7 @@ def build_viewer_html(model: str = "") -> str:
             history.replaceState(null, '', '/?model=' + encodeURIComponent(model));  // reload keeps this splat
             hideMaskOverlay();
             Flythrough.pause();
-            MetadataLinks.close();
+            if (window.MetadataLinks) MetadataLinks.close();
 
             // Notify backend of model switch (non-blocking)
             fetch('/load_model?model=' + encodeURIComponent(model));
@@ -711,7 +732,7 @@ def build_viewer_html(model: str = "") -> str:
             if (currentModel !== model) return;  // another model was picked meanwhile
             iframe.src = Flythrough.viewerSrc(model, undefined, orient);
             const loaded = await ModelLoading.track(model);
-            if (loaded && currentModel === model) Orient.refresh();
+            if (loaded && currentModel === model && window.Orient) Orient.refresh();
         }});
 
         // Initial model: track its real load too
@@ -719,9 +740,9 @@ def build_viewer_html(model: str = "") -> str:
             this.removeEventListener('load', handler);
             Flythrough.onViewerLoaded();
         }});
-        Orient.init();
+        if (window.Orient) Orient.init();
         refreshModels();
-        ModelLoading.track(currentModel).then((loaded) => {{ if (loaded) Orient.refresh(); }});
+        ModelLoading.track(currentModel).then((loaded) => {{ if (loaded && window.Orient) Orient.refresh(); }});
 
         // Upload with progress
         function uploadPlyFile(input) {{
@@ -841,7 +862,7 @@ def build_viewer_html(model: str = "") -> str:
                     segMasks = data;
                     selectedMaskIndex = null;
                     statusEl.textContent = '✅ Found ' + data.num_masks + ' object(s): "' + prompt + '" — select ONE below';
-                    document.getElementById('extract-btn').disabled = true;
+                    setDisabled('extract-btn', true);
                     buildObjectList(data.masks, prompt);
                     // Show mask overlay on the viewer
                     if (data.overlay) {{
@@ -873,7 +894,7 @@ def build_viewer_html(model: str = "") -> str:
             hideMaskOverlay();
             document.getElementById('seg-object-list').innerHTML = '';
             document.getElementById('seg-status').textContent = 'Click on viewer to segment objects with text or click';
-            document.getElementById('extract-btn').disabled = true;
+            setDisabled('extract-btn', true);
             fetch('/segment/clear', {{ method: 'POST' }}).catch(() => {{}});
         }}
 
@@ -908,8 +929,8 @@ def build_viewer_html(model: str = "") -> str:
                 el.style.border = isSel ? '1px solid #4da3ff' : '1px solid #333';
                 el.querySelector('input').checked = isSel;
             }});
-            document.getElementById('extract-btn').disabled = false;
-            document.getElementById('seg-status').textContent = '\u2705 Object #' + (index + 1) + ' selected \u2014 ready to extract';
+            setDisabled('extract-btn', false);
+            document.getElementById('seg-status').textContent = '\u2705 Object #' + (index + 1) + ' selected' + (document.getElementById('extract-btn') ? ' \u2014 ready to extract' : '');
             // Fetch single-object overlay to highlight only the selected mask
             try {{
                 const resp = await fetch('/segment/mask_overlay/' + index);
@@ -953,7 +974,7 @@ def build_viewer_html(model: str = "") -> str:
             }}
             const statusEl = document.getElementById('extract-status');
             statusEl.textContent = '⏳ Extracting 3D gaussians from mask region...';
-            document.getElementById('extract-btn').disabled = true;
+            setDisabled('extract-btn', true);
 
             try {{
                 const resp = await fetch('/garfield/extract', {{
@@ -975,23 +996,23 @@ def build_viewer_html(model: str = "") -> str:
                                 data.num_gaussians = sData.num_gaussians;
                                 lastExtraction = data;
                                 statusEl.textContent = '✅ Extracted ' + sData.num_gaussians.toLocaleString() + ' gaussians from masked region';
-                                document.getElementById('trellis-btn').disabled = false;
-                                document.getElementById('extract-btn').disabled = false;
+                                setDisabled('trellis-btn', false);
+                                setDisabled('extract-btn', false);
                                 addExtractionToList(data);
                             }} else if (sData.status === 'error') {{
                                 clearInterval(pollInterval);
                                 statusEl.textContent = '❌ Extraction failed';
-                                document.getElementById('extract-btn').disabled = false;
+                                setDisabled('extract-btn', false);
                             }}
                         }} catch(pe) {{ /* ignore poll errors */ }}
                     }}, 2000);
                 }} else {{
                     statusEl.textContent = '❌ ' + (data.error || 'Extraction failed');
-                    document.getElementById('extract-btn').disabled = false;
+                    setDisabled('extract-btn', false);
                 }}
             }} catch(e) {{
                 statusEl.textContent = '❌ Error: ' + e.message;
-                document.getElementById('extract-btn').disabled = false;
+                setDisabled('extract-btn', false);
             }}
         }}
 
@@ -1015,8 +1036,8 @@ def build_viewer_html(model: str = "") -> str:
         function clearExtractions() {{
             document.getElementById('extraction-list').innerHTML = '';
             document.getElementById('extract-status').textContent = 'Segment an object first, then extract 3D';
-            document.getElementById('extract-btn').disabled = true;
-            document.getElementById('trellis-btn').disabled = true;
+            setDisabled('extract-btn', true);
+            setDisabled('trellis-btn', true);
             lastExtraction = null;
             fetch('/garfield/clear', {{ method: 'POST' }}).catch(() => {{}});
         }}
@@ -1031,7 +1052,7 @@ def build_viewer_html(model: str = "") -> str:
             }}
             const statusEl = document.getElementById('trellis-status');
             statusEl.textContent = '🔮 Sending to TRELLIS.2...';
-            document.getElementById('trellis-btn').disabled = true;
+            setDisabled('trellis-btn', true);
 
             try {{
                 const resp = await fetch('/trellis/reconstruct', {{
@@ -1052,16 +1073,17 @@ def build_viewer_html(model: str = "") -> str:
             }} catch(e) {{
                 statusEl.textContent = '❌ Error: ' + e.message + ' (is trellis-service running?)';
             }}
-            document.getElementById('trellis-btn').disabled = false;
+            setDisabled('trellis-btn', false);
         }}
 
         // ===================================================================
         // Init
         // ===================================================================
         Flythrough.render(document.getElementById('flythrough-section'));
-        Measure.render(document.getElementById('measure-section'));
-        CosmosActivity.render(document.getElementById('measure-section'));
-        ArtiFixer.render(document.getElementById('artifixer-section'));
+        // Optional modules (only loaded when their feature is in VIEWER_PROFILE)
+        if (window.Measure) Measure.render(document.getElementById('measure-section'));
+        if (window.CosmosActivity) CosmosActivity.render(document.getElementById('measure-section'));
+        if (window.ArtiFixer) ArtiFixer.render(document.getElementById('artifixer-section'));
         window.addEventListener('load', () => {{
             refreshModels();
         }});
@@ -1814,7 +1836,9 @@ async def health():
     return {
         "status": "healthy",
         "model_loaded": current_model is not None,
-        "sam3_loaded": sam3_loaded
+        "sam3_loaded": sam3_loaded,
+        "profile": VIEWER_PROFILE,
+        "features": sorted(FEATURES),
     }
 
 

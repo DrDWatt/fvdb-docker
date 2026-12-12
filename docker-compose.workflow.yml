@@ -311,6 +311,8 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
       - CUDA_VISIBLE_DEVICES=0
       - VIEWER_PORT=8086
+      # Feature tier (supersplat-viewer/features/profiles.py): full (dev: + Cosmos, ArtiFixer) | view | analyze | reconstruct
+      - VIEWER_PROFILE=${VIEWER_PROFILE:-full}
       - MODEL_DIR=/app/splat-models
       - SAM3_MODEL_DIR=/app/models/sam3
       - TRELLIS_URL=http://trellis-reconstructor:8013

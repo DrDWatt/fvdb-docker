@@ -15,12 +15,18 @@ from support.ply import grid_points, orbit_cameras, write_splat_ply
 
 
 @pytest.fixture
-def ss(tmp_path, monkeypatch):
+def ss(request, tmp_path, monkeypatch):
+    """The service module; `@pytest.mark.parametrize("ss", ["view"], indirect=True)` imports it with that
+    VIEWER_PROFILE (default: unset = the local `full` profile)."""
     for name in ("models", "outputs", "cache"):
         (tmp_path / name).mkdir()
     monkeypatch.setenv("MODEL_DIR", str(tmp_path / "models"))
     monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "outputs"))
     monkeypatch.setenv("CACHE_DIR", str(tmp_path / "cache"))
+    if getattr(request, "param", None):
+        monkeypatch.setenv("VIEWER_PROFILE", request.param)
+    else:
+        monkeypatch.delenv("VIEWER_PROFILE", raising=False)
     sys.modules.pop("supersplat_service", None)
     module = importlib.import_module("supersplat_service")
     yield module
