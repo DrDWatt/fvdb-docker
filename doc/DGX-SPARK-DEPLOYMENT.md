@@ -94,16 +94,16 @@ All other services are internal (ClusterIP).
 
 Repository: `172176423313.dkr.ecr.us-east-1.amazonaws.com/reality-engine`
 
-| Tag | Component | Size | Configurations |
+| Tag | Component | Download (compressed) | Configurations |
 |-----|-----------|------|----------------|
-| `viewer-1.0.0` | SuperSplat viewer :8086 (SAM3, GARField extraction, RAG, crawler client) | ~20 GB | 1, 2, 3 |
-| `rendering-1.0.0` | PLY model service :8001 (model documents) | ~0.4 GB | 2, 3 |
-| `ollama-1.0.0` | Ollama 0.16.2 + nemotron-mini | ~8 GB | 2, 3 |
-| `blueprints-api-1.0.0` | Splat Blueprints API :8000 (web crawler, RAG references) | ~0.3 GB | 2, 3 |
-| `mongo-7.0.15` | MongoDB 7.0.15 | ~0.7 GB | 2, 3 |
-| `trellis-1.0.0` | TRELLIS.2 :8013 (512 pipeline, memory-budgeted) | ~37 GB | 3 |
+| `viewer-1.0.0` | SuperSplat viewer :8086 (SAM3, GARField extraction, RAG, crawler client) | 14 GB | 1, 2, 3 |
+| `rendering-1.0.0` | PLY model service :8001 (model documents) | 0.15 GB | 2, 3 |
+| `ollama-1.0.0` | Ollama 0.16.2 + nemotron-mini | 5.8 GB | 2, 3 |
+| `blueprints-api-1.0.0` | Splat Blueprints API :8000 (web crawler, RAG references) | 0.1 GB | 2, 3 |
+| `mongo-7.0.15` | MongoDB 7.0.15 | 0.25 GB | 2, 3 |
+| `trellis-1.0.0` | TRELLIS.2 :8013 (512 pipeline, memory-budgeted) | 27.8 GB | 3 |
 
-Total download: configuration 1 ~20 GB, 2 ~30 GB, 3 ~67 GB.
+Total download: configuration 1 ~14 GB, 2 ~20 GB, 3 ~48 GB (on disk after extraction: ~20 / ~30 / ~67 GB).
 
 ## Memory (128 GB unified)
 

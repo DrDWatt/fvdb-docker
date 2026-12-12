@@ -57,12 +57,12 @@ graph TB
 
 | Component | Image (`reality-engine:` tag) | Port | GPU | Volumes | In configuration |
 |-----------|-------------------------------|------|-----|---------|------------------|
-| viewer | `viewer-1.0.0` (~20 GB, SuperSplat v1.27.1, SAM3) | 8086 (NodePort 30086) | 2, 3 | models, viewer-work | 1, 2, 3 |
+| viewer | `viewer-1.0.0` (14 GB download, SuperSplat v1.27.1, SAM3) | 8086 (NodePort 30086) | 2, 3 | models, viewer-work | 1, 2, 3 |
 | rendering | `rendering-1.0.0` | 8001 | – | models | 2, 3 |
 | ollama | `ollama-1.0.0` (nemotron-mini baked in) | 11434 | yes | – | 2, 3 |
 | blueprints | `blueprints-api-1.0.0` | 8000 | – | blueprints-data | 2, 3 |
 | mongo | `mongo-7.0.15` | 27017 | – | mongo-data | 2, 3 |
-| trellis | `trellis-1.0.0` (~37 GB, TRELLIS.2-4B) | 8013 (NodePort 30813) | yes | trellis-outputs | 3 |
+| trellis | `trellis-1.0.0` (28 GB download, TRELLIS.2-4B) | 8013 (NodePort 30813) | yes | trellis-outputs | 3 |
 
 Viewer functions per configuration:
 

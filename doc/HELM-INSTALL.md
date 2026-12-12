@@ -109,7 +109,7 @@ helm install re oci://$REGISTRY/reality-engine-charts/reality-engine-analyze --v
 helm install re oci://$REGISTRY/reality-engine-charts/reality-engine-reconstruct --version 1.0.0 -n reality-engine
 ```
 
-First start pulls the images (viewer ~20 GB, trellis ~37 GB, ollama ~8 GB); follow it with
+First start pulls the images (downloads: viewer 14 GB, trellis 28 GB, ollama 6 GB); follow it with
 `kubectl -n reality-engine get pods -w`. All pods `Running` and `1/1 READY` = installed.
 
 Switch configuration:
