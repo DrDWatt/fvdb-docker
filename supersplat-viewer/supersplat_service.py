@@ -229,13 +229,20 @@ def viewer_src(model: str) -> str:
             f"&settings={quote(settings, safe='')}&noanim&noui&webgl{extra}")
 
 
-def build_viewer_html() -> str:
-    """Build the HTML page that embeds SuperSplat viewer with AI controls."""
+def build_viewer_html(model: str = "") -> str:
+    """Build the HTML page that embeds SuperSplat viewer with AI controls.
+
+    `model` (from /?model=<ply>) is the splat this tab shows; each tab keeps its own, so several viewers
+    can show different splats side by side and a reload reopens the same one. The <option> is marked
+    `selected` and the select has autocomplete="off": Chrome otherwise restores the previous dropdown value
+    on reload while the iframe loads another PLY (dropdown and splat disagree, 2026-12-10).
+    """
+    from html import escape
     models = get_available_models()
+    first_model = model if model in models else (models[0] if models else "")
     model_options = "\n".join(
-        f'<option value="{m}">{m}</option>' for m in models
+        f'<option value="{escape(m)}"{" selected" if m == first_model else ""}>{escape(m)}</option>' for m in models
     )
-    first_model = models[0] if models else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -503,6 +510,11 @@ def build_viewer_html() -> str:
             border-radius: 2px;
             transition: width 0.3s ease;
         }}
+        #loading-overlay .load-text {{ max-width: 70%; text-align: center; }}
+        #loading-overlay .load-retry {{
+            margin-top: 14px; padding: 6px 16px; border: 1px solid #17a2b8; border-radius: 4px;
+            background: transparent; color: #17a2b8; cursor: pointer; font-size: 13px;
+        }}
     </style>
 </head>
 <body>
@@ -512,6 +524,7 @@ def build_viewer_html() -> str:
             <div class="spinner"></div>
             <div class="load-text" id="loading-text">Loading model...</div>
             <div class="load-bar-bg"><div class="load-bar-fill" id="loading-bar"></div></div>
+            <button id="loading-retry" class="load-retry" style="display:none">↻ Retry</button>
         </div>
         <img id="mask-overlay" class="seg-mask-overlay" style="display:none;" />
         <iframe id="viewer-iframe" src="{viewer_src(first_model)}"></iframe>
@@ -553,7 +566,7 @@ def build_viewer_html() -> str:
         <!-- Model Selection -->
         <div class="ctrl-section">
             <h3>Model</h3>
-            <select id="model-select">
+            <select id="model-select" autocomplete="off">
                 {model_options}
             </select>
             <div class="btn-row">
@@ -644,7 +657,7 @@ def build_viewer_html() -> str:
         // ===================================================================
         // State
         // ===================================================================
-        let currentModel = '{first_model}';
+        let currentModel = {json.dumps(first_model)};  // this tab's splat (also in the URL: /?model=)
         let segMasks = null;
         let selectedMaskIndex = null;
         let lastExtraction = null;
@@ -661,12 +674,15 @@ def build_viewer_html() -> str:
         // Model management
         // ===================================================================
         async function refreshModels() {{
-            const resp = await fetch('/info');
+            // Info describes THIS tab's splat (the server-wide current_model is whichever tab switched last)
+            const resp = await fetch('/info?model=' + encodeURIComponent(currentModel));
             const data = await resp.json();
             const select = document.getElementById('model-select');
+            const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({{ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }}[c]));
             select.innerHTML = data.models_available.map(
-                m => `<option value="${{m}}" ${{m === currentModel ? 'selected' : ''}}>${{m}}</option>`
+                m => `<option value="${{esc(m)}}" ${{m === currentModel ? 'selected' : ''}}>${{esc(m)}}</option>`
             ).join('');
+            select.value = currentModel;
             document.getElementById('info-model').textContent = data.current_model || '-';
             document.getElementById('info-gaussians').textContent = data.num_gaussians || '-';
         }}
@@ -675,23 +691,27 @@ def build_viewer_html() -> str:
 
         document.getElementById('model-select').addEventListener('change', async function() {{
             const model = this.value;
+            // This tab now shows `model`: set it before the (possibly 40+ min) load, so a slower earlier
+            // switch finishing later can't put the dropdown/Info back on the previous splat.
+            currentModel = model;
+            history.replaceState(null, '', '/?model=' + encodeURIComponent(model));  // reload keeps this splat
             hideMaskOverlay();
             Flythrough.pause();
             MetadataLinks.close();
 
             // Notify backend of model switch (non-blocking)
-            fetch('/load_model?model=' + model);
+            fetch('/load_model?model=' + encodeURIComponent(model));
+            refreshModels();
 
             // SuperSplat fetches and renders client-side; ModelLoading reports real download/build progress
             const iframe = document.getElementById('viewer-iframe');
             iframe.onload = function() {{ Flythrough.onViewerLoaded(); }};
             let orient = null;  // up-axis fix for PLYs without trained cameras (features/orientation.py)
             try {{ orient = (await (await fetch('/flythrough/info/' + encodeURIComponent(model))).json()).orient; }} catch (e) {{}}
+            if (currentModel !== model) return;  // another model was picked meanwhile
             iframe.src = Flythrough.viewerSrc(model, undefined, orient);
-            await ModelLoading.track(model);
-            currentModel = model;
-            refreshModels();
-            Orient.refresh();
+            const loaded = await ModelLoading.track(model);
+            if (loaded && currentModel === model) Orient.refresh();
         }});
 
         // Initial model: track its real load too
@@ -700,7 +720,8 @@ def build_viewer_html() -> str:
             Flythrough.onViewerLoaded();
         }});
         Orient.init();
-        ModelLoading.track(currentModel).then(() => Orient.refresh());
+        refreshModels();
+        ModelLoading.track(currentModel).then((loaded) => {{ if (loaded) Orient.refresh(); }});
 
         // Upload with progress
         function uploadPlyFile(input) {{
@@ -756,11 +777,12 @@ def build_viewer_html() -> str:
         async function deleteModel() {{
             const model = document.getElementById('model-select').value;
             if (!model || !confirm('Delete ' + model + '?')) return;
-            const resp = await fetch('/delete_model?model=' + model, {{ method: 'DELETE' }});
+            const resp = await fetch('/delete_model?model=' + encodeURIComponent(model), {{ method: 'DELETE' }});
             if (resp.ok) {{
                 await refreshModels();
                 const select = document.getElementById('model-select');
                 if (select.options.length > 0) {{
+                    select.value = select.options[0].value;  // the deleted model is gone from the list
                     select.dispatchEvent(new Event('change'));
                 }}
             }} else {{
@@ -812,7 +834,7 @@ def build_viewer_html() -> str:
                 const resp = await fetch('/segment/text', {{
                     method: 'POST',
                     headers: {{ 'Content-Type': 'application/json' }},
-                    body: JSON.stringify({{ prompt: prompt, image: imageData, camera: cameraData }})
+                    body: JSON.stringify({{ prompt: prompt, image: imageData, camera: cameraData, model: currentModel }})
                 }});
                 const data = await resp.json();
                 if (data.status === 'ok') {{
@@ -1052,20 +1074,22 @@ def build_viewer_html() -> str:
 # Routes: Pages
 # ---------------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
-async def index():
-    """Main viewer page."""
-    return HTMLResponse(content=build_viewer_html())
+async def index(model: str = ""):
+    """Main viewer page; /?model=<ply> opens that splat (one per tab)."""
+    return HTMLResponse(content=build_viewer_html(model))
 
 
 # ---------------------------------------------------------------------------
 # Routes: Model management
 # ---------------------------------------------------------------------------
 @app.get("/info")
-async def info():
-    """Return current model info and available models."""
-    count = get_gaussian_count(current_model) if current_model else 0
+async def info(model: str = ""):
+    """Model info + available models. ?model=<ply> = the asking tab's splat (each tab shows its own);
+    without it, the server-wide current_model (the last one switched to by any tab)."""
+    name = Path(model).name if model and (MODEL_DIR / Path(model).name).is_file() else current_model
+    count = get_gaussian_count(name) if name else 0
     return {
-        "current_model": current_model,
+        "current_model": name,
         "num_gaussians": f"{count:,}" if count > 0 else "N/A",
         "models_available": get_available_models()
     }
@@ -1254,7 +1278,7 @@ async def segment_with_text(body: dict):
             overlay_b64 = b64mod.b64encode(buf.getvalue()).decode('utf-8')
 
         last_segmentation.clear()
-        last_segmentation.update(prompt=prompt, model=current_model, masks=mask_data)
+        last_segmentation.update(prompt=prompt, model=body.get("model") or current_model, masks=mask_data)
 
         return {
             "status": "ok",

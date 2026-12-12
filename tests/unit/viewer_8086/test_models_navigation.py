@@ -73,7 +73,26 @@ def test_viewer_page_includes_navigation_and_feature_controls(client, scene):
                    "/web/features.css", "window.FLY_MIN_SECONDS = 30", 'id="seg-prompt"', 'id="extract-btn"',
                    'id="trellis-btn"'):
         assert marker in html, marker
-    assert f'<option value="{scene}">' in html
+    assert f'<option value="{scene}" selected>' in html
+
+
+def test_each_tab_opens_its_own_model_from_the_url(client, ss, scene):
+    """/?model=<ply> = this tab's splat: iframe content, selected option, JS currentModel and Info all agree,
+    so several viewers can show different splats and a reload reopens the same one."""
+    write_splat_ply(ss.MODEL_DIR / "zz_other.ply", points=[[i, 0.0, 0.0] for i in range(7)])
+    html = client.get("/?model=zz_other.ply").text
+    assert parse_qs(urlparse(viewer_iframe_url(html)).query)["content"] == ["/models/zz_other.ply"]
+    assert '<option value="zz_other.ply" selected>' in html and f'<option value="{scene}">' in html
+    assert 'let currentModel = "zz_other.ply";' in html
+    assert '<select id="model-select" autocomplete="off">' in html  # Chrome must not restore a stale selection
+    assert "history.replaceState(null, '', '/?model=' + encodeURIComponent(model))" in html
+    # unknown model in the URL falls back to the first PLY
+    assert parse_qs(urlparse(viewer_iframe_url(client.get("/?model=nope.ply").text)).query)["content"] == [f"/models/{scene}"]
+    # Info for this tab's model, independent of the server-wide current model
+    assert client.get("/info?model=zz_other.ply").json() | {"models_available": None} == \
+        {"current_model": "zz_other.ply", "num_gaussians": "7", "models_available": None}
+    assert client.get("/info").json()["current_model"] == scene
+    assert client.get("/info?model=../etc/passwd").json()["current_model"] == scene
 
 
 def test_segmented_objects_and_extractions_get_metadata_links(client, scene):

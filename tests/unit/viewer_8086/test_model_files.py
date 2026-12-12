@@ -19,6 +19,25 @@ def test_download_progress_and_caching(client, scene, ss):
     assert client.get(f"/models/{scene}", headers={"Range": f"bytes={len(data) + 5}-"}).status_code == 416
 
 
+def test_each_download_keeps_its_own_record_with_stall_fields(client, scene, ss):
+    """Several tabs / retries loading the same PLY: each download is listed (newest last), so a tab follows
+    its own one; last_chunk_at lets the page detect a stall; a complete download is not aborted."""
+    size = (ss.MODEL_DIR / scene).stat().st_size
+    for _ in range(3):
+        assert client.get(f"/models/{scene}").status_code == 200
+    client.get(f"/models/{scene}", headers={"Range": "bytes=100-"})
+    p = client.get(f"/models-progress/{scene}").json()
+    assert len(p["downloads"]) == 4 and p["downloads"][-1]["range_start"] == 100
+    starts = [d["started_at"] for d in p["downloads"]]
+    assert starts == sorted(starts)
+    for d in p["downloads"]:
+        assert d["done"] and not d["aborted"] and d["percent"] == 100.0
+        assert d["started_at"] <= d["last_chunk_at"] <= p["server_now"] and d["total"] == size
+    for _ in range(10):  # only the recent ones are kept
+        client.get(f"/models/{scene}")
+    assert len(client.get(f"/models-progress/{scene}").json()["downloads"]) == ss.model_files.KEEP_DOWNLOADS
+
+
 def test_progress_before_any_download_and_missing_model(client, scene):
     assert client.get(f"/models-progress/{scene}").json() == {"model": scene, "started": False}
     assert client.get("/models/missing.ply").status_code == 404

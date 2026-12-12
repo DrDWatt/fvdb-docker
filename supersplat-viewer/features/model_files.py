@@ -5,11 +5,17 @@
                                  (resume) are served by FileResponse unchanged.
                                  ETag = size-mtime; If-None-Match -> 304, and Cache-Control lets the browser
                                  reuse its cached copy, so a model is downloaded once per change.
-  * GET /models-progress/{name}  the latest download of that model: bytes_sent, total, MB/s, done.
+  * GET /models-progress/{name}  the latest download of that model: bytes_sent, total, MB/s, done, plus
+                                 `downloads` = the recent downloads of that model (newest last), so several
+                                 tabs loading the same PLY each follow their own record (web/loading.js).
+                                 `last_chunk_at` (server clock) lets the page detect a stalled download;
+                                 `aborted` is set once the server sees the client went away.
 
 Measured 2026-10-18: Frankfurt (711 MB, 10.5 M gaussians) and Graz (1.3 GB, 19.2 M) load in 10-11 s
 in Chromium on the Spark itself; on a remote browser the page previously showed a black canvas for the
 whole download because the loading overlay closed on iframe load and the viewer UI is hidden (noui).
+2026-12-10: the Mac link measured 0.23-0.85 MB/s, so new_peacock.ply (2.4 GB) needs ~40-60 min; the page
+must keep waiting while bytes arrive instead of giving up after a fixed time.
 """
 import logging
 import re
@@ -23,11 +29,12 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 logger = logging.getLogger("supersplat-viewer.models")
 CHUNK = 4 * 1024 * 1024
 CACHE_CONTROL = "private, max-age=86400, must-revalidate"
+KEEP_DOWNLOADS = 8  # recent download records kept per model (one per tab/retry)
 
 
 def create_router(model_dir: Path) -> APIRouter:
     router = APIRouter(tags=["model-files"])
-    progress: dict[str, dict] = {}
+    progress: dict[str, list[dict]] = {}
 
     def _path(name: str) -> Path:
         path = model_dir / Path(name).name
@@ -57,9 +64,12 @@ def create_router(model_dir: Path) -> APIRouter:
                 return Response(status_code=416, headers={"Content-Range": f"bytes */{st.st_size}"})
             status = 206
         client = request.client.host if request.client else "?"
-        rec = {"model": path.name, "total": st.st_size, "bytes_sent": start, "range_start": start, "started_at": time.time(),
-               "done": False, "seconds": 0.0, "mb_per_s": 0.0, "client": client}
-        progress[path.name] = rec
+        now = time.time()
+        rec = {"model": path.name, "total": st.st_size, "bytes_sent": start, "range_start": start, "started_at": now,
+               "last_chunk_at": now, "done": False, "aborted": False, "seconds": 0.0, "mb_per_s": 0.0, "client": client}
+        records = progress.setdefault(path.name, [])
+        records.append(rec)
+        del records[:-KEEP_DOWNLOADS]
 
         def stream():
             try:
@@ -70,10 +80,12 @@ def create_router(model_dir: Path) -> APIRouter:
                         yield chunk
                         left -= len(chunk)
                         rec["bytes_sent"] += len(chunk)
-                        rec["seconds"] = time.time() - rec["started_at"]
+                        rec["last_chunk_at"] = time.time()
+                        rec["seconds"] = rec["last_chunk_at"] - rec["started_at"]
                         rec["mb_per_s"] = (rec["bytes_sent"] - start) / 1e6 / max(rec["seconds"], 1e-6)
                 rec["done"] = rec["bytes_sent"] >= end + 1
             finally:
+                rec["aborted"] = not rec["done"]
                 logger.info(f"Model download {path.name}{f' (range from {start / 1e6:.0f} MB)' if start else ''}: "
                             f"{rec['bytes_sent'] / 1e6:.0f}/{rec['total'] / 1e6:.0f} MB in {rec['seconds']:.1f}s "
                             f"({rec['mb_per_s']:.1f} MB/s) to {client}{'' if rec['done'] else ' [aborted]'}")
@@ -86,9 +98,11 @@ def create_router(model_dir: Path) -> APIRouter:
     @router.get("/models-progress/{filename}")
     async def model_progress(filename: str):
         name = Path(filename).name
-        rec = progress.get(name)
-        if rec is None:
+        records = progress.get(name)
+        if not records:
             return {"model": name, "started": False}
-        return {**rec, "started": True, "server_now": time.time(), "percent": round(100 * rec["bytes_sent"] / max(rec["total"], 1), 1)}
+        pct = lambda r: round(100 * r["bytes_sent"] / max(r["total"], 1), 1)  # noqa: E731
+        downloads = [{**r, "percent": pct(r)} for r in records]
+        return {**downloads[-1], "started": True, "server_now": time.time(), "downloads": downloads}
 
     return router
