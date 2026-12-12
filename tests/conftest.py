@@ -9,6 +9,6 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-for path in (REPO / "tests", REPO / "shared", REPO / "supersplat-viewer", REPO / "fvdb-viewer"):
+for path in (REPO / "tests", REPO / "shared", REPO / "supersplat-viewer", REPO / "fvdb-viewer", REPO / "trellis-service"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))

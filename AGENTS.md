@@ -30,12 +30,35 @@
   `blueprints_token` (~/splat-blueprints/secrets/viewer.token) and never reaches the browser. RAG material
   (Upload Info + object notes/files) is sent as measurement references.
 - Model downloads (`features/model_files.py`) report progress (`/models-progress/<ply>`), log MB/s per client,
-  support Range resumes and browser caching. The Mac on Wi-Fi measured ~2 MB/s (2026-10-18).
+  support Range resumes and browser caching. The Mac on Wi-Fi measured ~2 MB/s (2026-10-18), 0.23-0.85 MB/s
+  (2026-12-10): new_peacock.ply (2.4 GB, 10 M splats) then takes 40-60 min. PLYs are served original and
+  uncompressed (user decision 2026-12-10: no SOG, no compression). `/models-progress` lists recent `downloads`
+  per model with `last_chunk_at`/`aborted`; `web/loading.js` follows its own one, has no time limit while
+  bytes arrive, and shows a warning + Retry on a stall (2 min no data) instead of fading to a black canvas.
+- One splat per tab: `/?model=<ply>` opens that model (iframe, selected option, `currentModel`, Info via
+  `/info?model=`), the URL follows the dropdown and the select is `autocomplete="off"` so a reload can't show
+  a different splat than the dropdown. Verified 2026-12-10 with two host-Chromium tabs (new_peacock +
+  Tesla ArtiFixer3D) loaded, orbited and switched at once. Still server-wide (one at a time across tabs):
+  SAM3 masks in `cache/`, GARField/TRELLIS jobs, RAG scene state.
 - PLYs without trained cameras get an up-axis estimate (`features/orientation.py`) passed as `?orient=` and a
   sweep around the least floater-blocked view (`flythrough._arc_track`).
 - The fVDB PLYs store trained cameras as extra PLY elements (`camera_to_world_matrices`,
   `projection_matrices`, `image_sizes`, `median_depths`); `supersplat-viewer/features/flythrough.py` reads them with numpy.
   The SuperSplat viewer displays splats rotated (0, 0, 180): viewer = (-x, -y, z).
+
+## TRELLIS.2 (:8013, `trellis-reconstructor`, `trellis-service/`, `docker-compose.master.yml`)
+- GB10 unified memory: on 2026-12-11 two jobs at 1024_cascade/4096 ran the driver out of memory next to
+  vLLM (`--gpu-memory-utilization 0.32`) - kernel `NVRM: Out of memory` at 13:57 and 18:07 - and the whole
+  Spark froze (power cycle). Check with `journalctl -b -1 | grep NVRM`.
+- Now budgeted: `TRELLIS_PIPELINE_TYPE=512`, `TEXTURE_SIZE=2048` (~20 GB), PyTorch cap
+  `TRELLIS_GPU_MEMORY_GB=24`, load needs 40 GB free, generation re-checks 16 GB free, `MemoryGuard` kills
+  the process below `TRELLIS_MEMORY_FLOOR_GB=12` (Docker restarts it), `mem_limit: 48g` without swap.
+  Use 1024_cascade/4096 only with vLLM stopped.
+- Model load watchdog `TRELLIS_LOAD_TIMEOUT_MINUTES=10` (normal load 80-127 s): fails the job, /health 503,
+  process exits. `HF_HUB_OFFLINE=1`: all weights local; `ckpts/ss_dec_conv3d_16l8_fp16` from
+  TRELLIS-image-large is bind-mounted from `trellis-data/hf-cache/` (older images lack it; Dockerfile fixed).
+- Unit tests: `tests/unit/trellis` (pipeline faked). Apply compose changes with
+  `docker compose -f docker-compose.master.yml up -d --no-deps trellis-service`.
 
 ## Tests (`tests/`, `docker-compose.test.yml`)
 | Suite | Where | Command |

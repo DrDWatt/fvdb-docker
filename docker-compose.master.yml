@@ -569,7 +569,10 @@ services:
       - ./trellis-service/static:/app/static:ro
       - ./trellis-data/outputs:/app/outputs
       - ./trellis-data/cache:/app/cache
-      # model_cache not mounted - models baked into image at build time
+      # model_cache not mounted - models baked into image at build time, except this sub-model (TRELLIS.2
+      # loads ckpts/ss_dec_conv3d_16l8_fp16 from TRELLIS-image-large). Images built before 2026-12-11 lack it,
+      # so it was fetched at runtime and lost on every recreate; kept on the host so HF_HUB_OFFLINE=1 works.
+      - ./trellis-data/hf-cache/models--microsoft--TRELLIS-image-large:/app/model_cache/hub/models--microsoft--TRELLIS-image-large
     deploy:
       resources:
         reservations:
@@ -583,16 +586,29 @@ services:
       - TRELLIS_PORT=8013
       - HF_HOME=/app/model_cache
       - HF_TOKEN=${HF_TOKEN}
+      # All weights are baked into the image: never call the Hub at load time. The load that hung on
+      # 2026-12-11 (18:39, job stuck at "Loading TRELLIS.2 model") stopped right after its online lookups.
+      - HF_HUB_OFFLINE=1
+      # Model-load watchdog (normal load ~2 min); on timeout the service fails the job and restarts itself
+      - TRELLIS_LOAD_TIMEOUT_MINUTES=10
       - ATTN_BACKEND=xformers
       # Memory tuning (GB10 unified memory). low_vram=0 keeps weights resident
       # once instead of ping-ponging CPU<->GPU (halves footprint: ~14 GB vs 28).
-      # Peak during a job is ~37 GB at 1024_cascade + 4096 textures; drop to
-      # PIPELINE_TYPE=512 / TEXTURE_SIZE=2048 to run in ~20 GB.
+      # Peak during a job is ~37 GB at 1024_cascade + 4096 textures; that ran the driver out of memory
+      # next to vLLM (0.32 of 119 GB) on 2026-12-11 (13:57 + 18:07, "NVRM: Out of memory") and froze the
+      # Spark. 512 / 2048 runs in ~20 GB. Use 1024_cascade / 4096 only with vLLM stopped.
       - TRELLIS_LOW_VRAM=0
-      - TRELLIS_PIPELINE_TYPE=1024_cascade
+      - TRELLIS_PIPELINE_TYPE=512
       - TRELLIS_MAX_NUM_TOKENS=49152
-      - TRELLIS_TEXTURE_SIZE=4096
-      - TRELLIS_MIN_FREE_GB=40
+      - TRELLIS_TEXTURE_SIZE=2048
+      - TRELLIS_MIN_FREE_GB=40           # needed free before loading the model
+      - TRELLIS_GPU_MEMORY_GB=24         # PyTorch allocator cap: over budget = clean job failure
+      - TRELLIS_GENERATE_MIN_FREE_GB=16  # re-checked right before generation
+      - TRELLIS_MEMORY_FLOOR_GB=12       # guard: kill TRELLIS if the system falls below this
+    # Host-side cap (model load reads ~21 GB of weights in RAM); no swap so a runaway job is killed
+    # instead of thrashing the Spark.
+    mem_limit: 48g
+    memswap_limit: 48g
     runtime: nvidia
     shm_size: '8gb'
     restart: unless-stopped

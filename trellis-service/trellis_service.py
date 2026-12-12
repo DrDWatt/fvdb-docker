@@ -48,6 +48,14 @@ CLEANUP_INTERVAL_SECONDS = int(os.environ.get("TRELLIS_CLEANUP_INTERVAL", "3600"
 IDLE_UNLOAD_SECONDS = float(os.environ.get("TRELLIS_IDLE_UNLOAD_MINUTES", "10")) * 60
 # Watchdog: fail any generation that runs longer than this (thrashing guard)
 JOB_TIMEOUT_SECONDS = float(os.environ.get("TRELLIS_JOB_TIMEOUT_MINUTES", "30")) * 60
+# Watchdog for the model load itself. Normal loads take 80-127 s (Oct 2026 logs). On 2026-12-11 a load
+# started at 18:39 hung forever (all threads parked on locks, 0% CPU, 21 GB half-loaded) right after the
+# Hugging Face online lookups, holding the one-GPU-job slot so every later job sat "Waiting for GPU".
+# A thread stuck inside from_pretrained cannot be cancelled, so after this timeout the job fails with a
+# clear message, queued jobs are failed too, /health turns 503, and the process exits so Docker's
+# restart policy brings back a clean service.
+LOAD_TIMEOUT_SECONDS = float(os.environ.get("TRELLIS_LOAD_TIMEOUT_MINUTES", "10")) * 60
+WEDGED_EXIT_DELAY_SECONDS = float(os.environ.get("TRELLIS_WEDGED_EXIT_DELAY_SECONDS", "15"))
 # Pre-flight: on the GB10 the GPU shares unified memory with the host, and
 # loading the 4B pipeline peaks well above its resident size. Refuse to start
 # a load unless at least this much memory is available, so we fail in
@@ -55,18 +63,33 @@ JOB_TIMEOUT_SECONDS = float(os.environ.get("TRELLIS_JOB_TIMEOUT_MINUTES", "30"))
 # leaving a half-loaded pipeline pinned in memory.
 MIN_FREE_GB = float(os.environ.get("TRELLIS_MIN_FREE_GB", "40"))
 
+# Memory budget (2026-12-11). On the GB10 GPU and host share 119 GB; with vLLM (--gpu-memory-utilization
+# 0.32), the viewers and GARField resident, ~67 GB is available. A 1024_cascade/4096 job (peak ~37 GB on
+# top of the load) ran the driver out of memory twice that day (kernel "NVRM: Out of memory" at 13:57 and
+# 18:07) and the whole Spark froze until a power cycle. A failed job is acceptable; a frozen Spark is not:
+#  * GPU_MEMORY_GB caps PyTorch's allocator (torch raises OutOfMemoryError -> the job fails cleanly)
+#  * GENERATE_MIN_FREE_GB is re-checked right before generation (other services may have grown)
+#  * MEMORY_FLOOR_GB: a guard thread polls MemAvailable during the job and kills this process the moment
+#    the system gets that low, which releases all of its unified memory before the driver locks up.
+GPU_MEMORY_GB = float(os.environ.get("TRELLIS_GPU_MEMORY_GB", "24"))       # 0 = no cap
+GENERATE_MIN_FREE_GB = float(os.environ.get("TRELLIS_GENERATE_MIN_FREE_GB", "16"))
+MEMORY_FLOOR_GB = float(os.environ.get("TRELLIS_MEMORY_FLOOR_GB", "12"))   # 0 = guard off
+MEMORY_GUARD_INTERVAL_SECONDS = float(os.environ.get("TRELLIS_MEMORY_GUARD_INTERVAL", "0.25"))
+_hard_exit = os._exit  # replaced in tests
+
 # Memory/quality knobs.
 # low_vram ping-pongs each model CPU<->GPU per stage. That helps a discrete
 # GPU with little VRAM, but on unified memory (GB10) it roughly doubles the
 # footprint (host copy + CUDA reserved cache) and adds copy time - so off.
 LOW_VRAM = os.environ.get("TRELLIS_LOW_VRAM", "0").lower() in ("1", "true", "yes")
 # '512' | '1024' | '1024_cascade' | '1536_cascade'. Higher = more tokens,
-# more activation memory and two extra 1.3B models resident.
-PIPELINE_TYPE = os.environ.get("TRELLIS_PIPELINE_TYPE", "1024_cascade")
+# more activation memory and two extra 1.3B models resident. Default 512 (~20 GB peak) fits the
+# GB10 next to vLLM; 1024_cascade needs vLLM stopped (see MEMORY budget above).
+PIPELINE_TYPE = os.environ.get("TRELLIS_PIPELINE_TYPE", "512")
 # Cap on sparse-latent tokens; the main driver of peak activation memory.
 MAX_NUM_TOKENS = int(os.environ.get("TRELLIS_MAX_NUM_TOKENS", "49152"))
 # GLB texture bake size (nvdiffrast buffers scale with its square).
-TEXTURE_SIZE = int(os.environ.get("TRELLIS_TEXTURE_SIZE", "4096"))
+TEXTURE_SIZE = int(os.environ.get("TRELLIS_TEXTURE_SIZE", "2048"))
 
 # Flow models each resolution tier needs; anything else is dropped after load.
 _TIER_MODELS = {
@@ -90,6 +113,7 @@ _pipeline_lock = threading.Lock()   # prevents concurrent double-load
 _job_semaphore = asyncio.Semaphore(1)  # serialize GPU jobs (one at a time)
 reconstruction_jobs: Dict[str, Dict[str, Any]] = {}
 job_metadata: Dict[str, Dict[str, Any]] = {}
+service_wedged: Optional[str] = None  # reason, once a model load hung (service restarts itself)
 
 app = FastAPI(
     title="TRELLIS.2 3D Reconstruction Service",
@@ -203,6 +227,48 @@ def available_memory_gb() -> float:
     return float("inf")  # unknown platform - don't block
 
 
+def apply_gpu_memory_cap(torch) -> Optional[float]:
+    """Cap PyTorch's CUDA allocator at GPU_MEMORY_GB (fraction of the device). Returns the fraction set."""
+    if GPU_MEMORY_GB <= 0 or not torch.cuda.is_available():
+        return None
+    total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+    fraction = min(1.0, GPU_MEMORY_GB / total_gb)
+    torch.cuda.set_per_process_memory_fraction(fraction, 0)
+    logger.info(f"PyTorch CUDA allocator capped at {GPU_MEMORY_GB:.0f} GB ({fraction:.2f} of {total_gb:.0f} GB)")
+    return fraction
+
+
+class MemoryGuard:
+    """Kill this process if system memory drops below MEMORY_FLOOR_GB while a job runs.
+
+    On unified memory the driver freezes the whole machine when it can't allocate; exiting releases all
+    of TRELLIS's memory first, and Docker's restart policy brings the service back."""
+
+    def __init__(self, job: Dict[str, Any]):
+        self.job, self._stop = job, threading.Event()
+        self._thread = threading.Thread(target=self._run, name="trellis-memory-guard", daemon=True)
+
+    def _run(self):
+        while not self._stop.wait(MEMORY_GUARD_INTERVAL_SECONDS):
+            free_gb = available_memory_gb()
+            if free_gb < MEMORY_FLOOR_GB:
+                msg = (f"Stopped to protect the Spark: system memory fell to {free_gb:.1f} GB (floor "
+                       f"{MEMORY_FLOOR_GB:.0f} GB) during '{self.job.get('current_step')}'. The service "
+                       "restarts itself; free memory (e.g. other GPU jobs) and resubmit.")
+                logger.critical(f"[{self.job.get('job_id')}] {msg}")
+                _fail(self.job, msg)
+                _hard_exit(137)
+                return
+
+    def start(self):
+        if MEMORY_FLOOR_GB > 0:
+            self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+
+
 def load_pipeline():
     """Load the TRELLIS.2 pipeline (thread-safe, lazy)."""
     global pipeline, pipeline_loaded, pipeline_last_used
@@ -222,6 +288,8 @@ def load_pipeline():
                 'PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True'
             )
 
+            import torch
+            apply_gpu_memory_cap(torch)
             from trellis2.pipelines import Trellis2ImageTo3DPipeline
             loaded = Trellis2ImageTo3DPipeline.from_pretrained(
                 "microsoft/TRELLIS.2-4B"
@@ -299,6 +367,27 @@ async def _idle_unload_loop():
             logger.error(f"[idle-unload] {e}")
 
 
+def _fail(job: Dict[str, Any], message: str):
+    job["status"] = "failed"
+    job["error"] = message
+    job["current_step"] = f"Failed: {message}"
+
+
+def _mark_wedged(job_id: str, reason: str):
+    """A model load hung: fail this job and every queued one with a clear message, report 503 on /health,
+    then exit so Docker restarts the container (the stuck load thread holds the pipeline lock and its
+    half-loaded tensors; only a new process frees them)."""
+    global service_wedged
+    service_wedged = reason
+    logger.error(f"[{job_id}] {reason} - restarting the service in {WEDGED_EXIT_DELAY_SECONDS:.0f}s")
+    for other in reconstruction_jobs.values():
+        if other["status"] in ("queued", "waiting", "loading_model"):
+            _fail(other, reason if other["job_id"] == job_id else
+                  "TRELLIS service is restarting after a hung model load - resubmit this reconstruction")
+    if WEDGED_EXIT_DELAY_SECONDS >= 0:  # tests disable the exit with a negative delay
+        asyncio.get_running_loop().call_later(WEDGED_EXIT_DELAY_SECONDS, os._exit, 1)
+
+
 async def run_reconstruction(job_id: str, image: Image.Image):
     """Run TRELLIS.2 reconstruction in a background thread.
 
@@ -313,6 +402,10 @@ async def run_reconstruction(job_id: str, image: Image.Image):
     job["status"] = "waiting"
     job["current_step"] = "Waiting for GPU (another job is running)"
     async with _job_semaphore:
+        if service_wedged:  # a hung load still holds the pipeline lock: don't queue behind it
+            _fail(job, "TRELLIS service is restarting after a hung model load - resubmit this reconstruction")
+            return
+        guard = MemoryGuard(job).start()  # kills the process before unified memory runs out
         try:
             job["status"] = "loading_model"
             job["progress"] = 0.1
@@ -329,11 +422,24 @@ async def run_reconstruction(job_id: str, image: Image.Image):
                         "services (e.g. vLLM --gpu-memory-utilization) and retry."
                     )
 
-            ready = await asyncio.to_thread(load_pipeline)
+            try:
+                ready = await asyncio.wait_for(asyncio.to_thread(load_pipeline), timeout=LOAD_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                _mark_wedged(job_id, f"Loading the TRELLIS.2 model did not finish in {LOAD_TIMEOUT_SECONDS/60:.0f} min "
+                                     "(normally ~2 min) - the service restarts itself; resubmit in about a minute")
+                return
             if not ready or pipeline is None:
                 job["status"] = "failed"
                 job["error"] = "TRELLIS.2 pipeline not available"
                 return
+
+            # Re-check headroom right before the activation-heavy part (other services may have grown)
+            free_gb = available_memory_gb()
+            if free_gb < GENERATE_MIN_FREE_GB:
+                raise Exception(
+                    f"Not enough free memory to generate safely: {free_gb:.0f} GB available, "
+                    f"{GENERATE_MIN_FREE_GB:.0f} GB required. Free memory (other GPU jobs) and retry."
+                )
 
             # Run image-to-3D generation
             job["status"] = "generating"
@@ -435,10 +541,10 @@ async def run_reconstruction(job_id: str, image: Image.Image):
             logger.error(f"[{job_id}] Reconstruction failed: {e}")
             import traceback
             traceback.print_exc()
-            job["status"] = "failed"
-            job["error"] = str(e)
-            job["current_step"] = f"Failed: {str(e)}"
+            if job["status"] != "failed":  # keep the memory guard's explanation if it already failed the job
+                _fail(job, str(e))
         finally:
+            guard.stop()
             # Release cached intermediate tensors after every job and
             # refresh the idle timer for the unload policy.
             pipeline_last_used = time.time()
@@ -454,6 +560,8 @@ async def run_reconstruction(job_id: str, image: Image.Image):
 
 @app.get("/health")
 async def health():
+    if service_wedged:
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "service": "trellis2", "error": service_wedged})
     return {
         "status": "healthy",
         "service": "trellis2",
@@ -467,6 +575,11 @@ async def health():
         "texture_size": TEXTURE_SIZE,
         "idle_unload_minutes": IDLE_UNLOAD_SECONDS / 60,
         "job_timeout_minutes": JOB_TIMEOUT_SECONDS / 60,
+        "load_timeout_minutes": LOAD_TIMEOUT_SECONDS / 60,
+        "gpu_memory_cap_gb": GPU_MEMORY_GB,
+        "generate_min_free_gb": GENERATE_MIN_FREE_GB,
+        "memory_floor_gb": MEMORY_FLOOR_GB,
+        "hf_hub_offline": os.environ.get("HF_HUB_OFFLINE", "0") == "1",
         "jobs_count": len(reconstruction_jobs),
         "max_models": MAX_MODELS,
         "model_ttl_hours": MODEL_TTL_SECONDS / 3600,

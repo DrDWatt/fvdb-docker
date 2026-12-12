@@ -147,6 +147,8 @@ print('Downloading DINOv3 (non-gated mirror)...'); \
 snapshot_download('PIA-SPACE-LAB/dinov3-vitl-pretrain-lvd1689m'); \
 print('Downloading BiRefNet background remover (non-gated)...'); \
 snapshot_download('ZhengPeng7/BiRefNet'); \
+print('Downloading the TRELLIS v1 sparse-structure decoder TRELLIS.2 loads from TRELLIS-image-large...'); \
+snapshot_download('microsoft/TRELLIS-image-large', allow_patterns=['ckpts/ss_dec_conv3d_16l8_fp16.*']); \
 print('All models downloaded successfully.')"
 
 # Patch the downloaded pipeline.json to use non-gated model repos
