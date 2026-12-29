@@ -46,6 +46,17 @@
   `projection_matrices`, `image_sizes`, `median_depths`); `supersplat-viewer/features/flythrough.py` reads them with numpy.
   The SuperSplat viewer displays splats rotated (0, 0, 180): viewer = (-x, -y, z).
 
+## SAM3 in :8086
+- Loaded on the first segmentation (~10 s), unloaded after 10 idle min. Weights: `SAM3_MODEL_DIR/sam3.pt` if present
+  (baked into the image; the dev compose mount `cache/sam3` hides it), else the Hugging Face cache/download.
+- Load watchdog `SAM3_LOAD_TIMEOUT_MINUTES=2`: a load hung in `model.cuda()` on 2026-12-28 and blocked all
+  segmentation. On timeout: clear error in the panel, /health 503, process exits, Docker restarts it (in-memory
+  object metadata, masks and extraction list are lost). Tests: `test_sam3_watchdog.py`.
+- Cause of the hang not found. It recurred once in 5 test loads that evening (stuck > 2 min; the others took ~12 s).
+  Lead: `NVRM: Out of memory` was logged during a load with 1.5 GB MemFree but 34 GB MemAvailable (page cache).
+- ECR `viewer-1.0.0` ignores its baked SAM3 weights and asks Hugging Face (401 without a token), so segmentation fails
+  in the analyze/reconstruct charts until the viewer image is rebuilt with `sam3_checkpoint()`.
+
 ## WWT ATC delivery: viewer profiles, release images, Helm charts (Dec 11 2026)
 - `VIEWER_PROFILE` (`supersplat-viewer/features/profiles.py`): `view` | `analyze` | `reconstruct` (cumulative tiers)
   | `full` (dev default: + Cosmos measure, ArtiFixer). Disabled features are not rendered and `profile_gate` answers

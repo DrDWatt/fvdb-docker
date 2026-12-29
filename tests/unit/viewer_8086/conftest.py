@@ -49,7 +49,8 @@ def services(monkeypatch):
 def sam3(ss, monkeypatch):
     install_fake_torch(monkeypatch)
     processor = FakeSam3Processor()
-    monkeypatch.setattr(ss, "load_sam3", lambda: True)
+    monkeypatch.setattr(ss, "sam3_checkpoint", lambda: "sam3.pt")
+    monkeypatch.setattr(ss, "load_sam3", lambda checkpoint: True)
     monkeypatch.setattr(ss, "sam3_processor", processor)
     return processor
 

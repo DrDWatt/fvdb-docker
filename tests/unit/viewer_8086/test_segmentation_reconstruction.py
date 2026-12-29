@@ -100,7 +100,8 @@ def test_orthographic_extraction_selects_gaussians_under_the_mask(client, ss, sa
 def test_perspective_extraction_matches_the_segmented_screen_region(client, ss, monkeypatch, scene, tmp_path):
     from support.fakes import install_fake_torch
     install_fake_torch(monkeypatch)
-    monkeypatch.setattr(ss, "load_sam3", lambda: True)
+    monkeypatch.setattr(ss, "sam3_checkpoint", lambda: "sam3.pt")
+    monkeypatch.setattr(ss, "load_sam3", lambda checkpoint: True)
     monkeypatch.setattr(ss, "sam3_processor", FakeSam3Processor(boxes=((0.0, 0.0, 1.0, 0.5),), scores=(0.9,)))
     segment(client, camera=look_at_origin_camera())  # mask = left half of the screen
     job_id, count = extract(client, scene)

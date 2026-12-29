@@ -109,6 +109,16 @@ SAM3_IDLE_UNLOAD_SECONDS = float(
     os.environ.get("SAM3_IDLE_UNLOAD_MINUTES", "10")
 ) * 60
 
+# Watchdog for the SAM3 load. A normal load takes ~10 s; on 2026-12-28 one hung in model.cuda() and every later
+# request waited behind it ("Segmenting with SAM3..." forever). A thread stuck there cannot be cancelled, so on
+# timeout the waiting requests get a clear error, /health turns 503 and the process exits for Docker to restart
+# it (same policy as trellis-service).
+SAM3_LOAD_TIMEOUT_SECONDS = float(os.environ.get("SAM3_LOAD_TIMEOUT_MINUTES", "2")) * 60
+SAM3_WEDGED_EXIT_DELAY_SECONDS = 3.0      # lets the error reach the browser first
+_hard_exit = os._exit                     # replaced in tests
+sam3_wedged: Optional[str] = None         # reason, once a load hung (the service restarts itself)
+_sam3_load_task: Optional[asyncio.Task] = None  # the load all concurrent requests wait on
+
 _sam3_lock = threading.Lock()          # prevents concurrent double-load
 _sam3_semaphore = asyncio.Semaphore(1)  # one GPU inference at a time
 
@@ -122,7 +132,18 @@ last_segmentation: Dict[str, Any] = {}
 # ---------------------------------------------------------------------------
 # SAM3 helper
 # ---------------------------------------------------------------------------
-def load_sam3():
+def sam3_checkpoint() -> str:
+    """Path of the SAM3 weights: SAM3_MODEL_DIR (baked into the image) or else the Hugging Face cache,
+    downloading them (3.4 GB, gated repo: needs HF_TOKEN) the first time."""
+    local = SAM3_MODEL_DIR / "sam3.pt"
+    if local.is_file():
+        return str(local)
+    from sam3.model_builder import download_ckpt_from_hf
+    logger.info(f"No SAM3 weights in {SAM3_MODEL_DIR}; using the Hugging Face cache/download")
+    return download_ckpt_from_hf(version="sam3")
+
+
+def load_sam3(checkpoint: str):
     """Load SAM3 model for image segmentation (thread-safe, lazy)."""
     global sam3_model, sam3_processor, sam3_loaded, sam3_last_used
     with _sam3_lock:
@@ -140,7 +161,7 @@ def load_sam3():
             torch.set_default_dtype(torch.float32)
             if hasattr(torch, 'set_float32_matmul_precision'):
                 torch.set_float32_matmul_precision('highest')
-            sam3_model = build_sam3_image_model()
+            sam3_model = build_sam3_image_model(checkpoint_path=checkpoint)
             sam3_processor = Sam3Processor(sam3_model)
             sam3_loaded = True
             sam3_last_used = time.time()
@@ -149,6 +170,37 @@ def load_sam3():
         except Exception as e:
             logger.error(f"Failed to load SAM3: {e}\n{traceback.format_exc()}")
             return False
+
+
+async def _load_sam3_guarded() -> Optional[str]:
+    """Load SAM3 under the watchdog. Returns None when ready, else the error for the user."""
+    global sam3_wedged
+    try:
+        # Outside the watchdog: a first-time download may legitimately take many minutes
+        checkpoint = await asyncio.to_thread(sam3_checkpoint)
+    except Exception as e:
+        logger.error(f"SAM3 weights unavailable: {e}\n{traceback.format_exc()}")
+        return f"SAM3 weights unavailable: {e}"
+    try:
+        loaded = await asyncio.wait_for(asyncio.to_thread(load_sam3, checkpoint), timeout=SAM3_LOAD_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        sam3_wedged = (f"SAM3 did not finish loading in {SAM3_LOAD_TIMEOUT_SECONDS / 60:.0f} min. The viewer is "
+                       "restarting itself: click Segment again in about 30 seconds (no need to reload the page).")
+        logger.error(f"{sam3_wedged} Exiting in {SAM3_WEDGED_EXIT_DELAY_SECONDS:.0f}s")
+        asyncio.get_running_loop().call_later(SAM3_WEDGED_EXIT_DELAY_SECONDS, _hard_exit, 1)
+        return sam3_wedged
+    return None if loaded else "SAM3 model failed to load"
+
+
+async def ensure_sam3() -> Optional[str]:
+    """Make SAM3 ready for a request (None) or return the error. Concurrent requests share one load, so they
+    all get the watchdog's answer instead of queueing behind a hung one."""
+    global _sam3_load_task
+    if sam3_wedged:
+        return sam3_wedged
+    if _sam3_load_task is None or _sam3_load_task.done():
+        _sam3_load_task = asyncio.create_task(_load_sam3_guarded())
+    return await asyncio.shield(_sam3_load_task)
 
 
 def unload_sam3():
@@ -1208,9 +1260,9 @@ async def segment_with_text(body: dict):
     if not prompt:
         return {"status": "error", "error": "No prompt provided"}
 
-    success = await asyncio.to_thread(load_sam3)
-    if not success:
-        return {"status": "error", "error": "SAM3 model failed to load"}
+    error = await ensure_sam3()
+    if error:
+        return {"status": "error", "error": error}
 
     # Serialize GPU inference: one request at a time avoids memory spikes
     await _sam3_semaphore.acquire()
@@ -1324,9 +1376,9 @@ async def segment_with_click(body: dict):
     x = body.get("x", 0)
     y = body.get("y", 0)
 
-    success = await asyncio.to_thread(load_sam3)
-    if not success:
-        return {"status": "error", "error": "SAM3 model failed to load"}
+    error = await ensure_sam3()
+    if error:
+        return {"status": "error", "error": error}
 
     await _sam3_semaphore.acquire()
     try:
@@ -1832,7 +1884,9 @@ async def trellis_reconstruct(body: dict, request: Request):
 # ---------------------------------------------------------------------------
 @app.get("/health")
 async def health():
-    """Health check endpoint."""
+    """Health check endpoint (503 once a SAM3 load hung, until the restart)."""
+    if sam3_wedged:
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "error": sam3_wedged})
     return {
         "status": "healthy",
         "model_loaded": current_model is not None,

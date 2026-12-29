@@ -315,6 +315,8 @@ services:
       - VIEWER_PROFILE=${VIEWER_PROFILE:-full}
       - MODEL_DIR=/app/splat-models
       - SAM3_MODEL_DIR=/app/models/sam3
+      # SAM3 load watchdog (normal load ~10 s): on timeout the viewer restarts itself instead of hanging
+      - SAM3_LOAD_TIMEOUT_MINUTES=2
       - TRELLIS_URL=http://trellis-reconstructor:8013
       - MODEL_SERVICE_URL=http://rendering-service:8001
       - OLLAMA_URL=http://ollama:11434
