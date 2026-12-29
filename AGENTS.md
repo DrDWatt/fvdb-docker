@@ -54,8 +54,10 @@
   object metadata, masks and extraction list are lost). Tests: `test_sam3_watchdog.py`.
 - Cause of the hang not found. It recurred once in 5 test loads that evening (stuck > 2 min; the others took ~12 s).
   Lead: `NVRM: Out of memory` was logged during a load with 1.5 GB MemFree but 34 GB MemAvailable (page cache).
-- ECR `viewer-1.0.0` ignores its baked SAM3 weights and asks Hugging Face (401 without a token), so segmentation fails
-  in the analyze/reconstruct charts until the viewer image is rebuilt with `sam3_checkpoint()`.
+- ECR `viewer-1.0.0` was republished under the same tag on 2026-12-28: the Dec 11 build ignored its baked SAM3 weights and
+  needed a Hugging Face token. Tested with `--network none` and no token: segmentation and GARField extraction work.
+- `trellis` / `trellis-1.0.0` in ECR carry the build-time HF_TOKEN in the image history (`ARG HF_TOKEN` in
+  `trellis-service/Dockerfile`; it should be a BuildKit secret, as in the viewer Dockerfile). Revoke the token, rebuild.
 
 ## WWT ATC delivery: viewer profiles, release images, Helm charts (Dec 11 2026)
 - `VIEWER_PROFILE` (`supersplat-viewer/features/profiles.py`): `view` | `analyze` | `reconstruct` (cumulative tiers)
